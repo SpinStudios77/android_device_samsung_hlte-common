@@ -64,12 +64,15 @@ ENABLE_VENDOR_RIL_SERVICE := true
 # Shims are added as DT_NEEDED by blob_fixup in extract-files.sh: bionic has
 # no LD_SHIM_LIBS, and blobs needing an old target SDK link libshim_sdk22.
 
-# Partitions
+# Partitions (non-A/B; Android 15+ defaults AB_OTA_UPDATER to true)
+AB_OTA_UPDATER := false
 BOARD_BOOTIMAGE_PARTITION_SIZE := 11534336
-BOARD_CACHEIMAGE_PARTITION_SIZE := 262144000
+BOARD_CACHEIMAGE_PARTITION_SIZE := 314572800
 BOARD_RECOVERYIMAGE_PARTITION_SIZE := 13631488
-BOARD_SYSTEMIMAGE_PARTITION_SIZE := 2365587456
-BOARD_USERDATAIMAGE_PARTITION_SIZE := 28651290624
+# system is 3584 MiB after hlte-repartition (github.com/SpinStudios77/hlte-repartition);
+# stock layout is 2304 MiB, which Android 16 + GApps does not fit.
+BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3758096384
+BOARD_USERDATAIMAGE_PARTITION_SIZE := 26992406528
 BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_FLASH_BLOCK_SIZE := 131072
 BOARD_ROOT_EXTRA_FOLDERS := efs firmware firmware-modem persist
