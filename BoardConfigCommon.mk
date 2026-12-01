@@ -54,6 +54,7 @@ BOARD_CUSTOM_BOOTIMG := true
 BOARD_CUSTOM_BOOTIMG_MK := hardware/samsung/mkbootimg.mk
 TARGET_KERNEL_SOURCE := kernel/samsung/msm8974
 TARGET_KERNEL_CLANG_COMPILE := false
+TARGET_KERNEL_VERSION := 3.4
 
 # Legacy BLOB Support
 TARGET_LD_SHIM_LIBS += \
