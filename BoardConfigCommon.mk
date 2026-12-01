@@ -60,14 +60,8 @@ TARGET_KERNEL_VERSION := 3.4
 ENABLE_VENDOR_RIL_SERVICE := true
 
 # Legacy BLOB Support
-TARGET_LD_SHIM_LIBS += \
-    /system/vendor/lib/hw/camera.vendor.msm8974.so|libshim_camera.so \
-    /system/vendor/lib/libperipheral_client.so|libshim_binder.so
-TARGET_PROCESS_SDK_VERSION_OVERRIDE += \
-    /system/bin/mediaserver=22 \
-    /system/vendor/bin/hw/android.hardware.sensors@1.0-service.samsung8974=22 \
-    /system/vendor/bin/mm-qcamera-daemon=22 \
-    /system/vendor/bin/hw/rild=27
+# Shims are added as DT_NEEDED by blob_fixup in extract-files.sh: bionic has
+# no LD_SHIM_LIBS, and blobs needing an old target SDK link libshim_sdk22.
 
 # Partitions
 BOARD_BOOTIMAGE_PARTITION_SIZE := 11534336
