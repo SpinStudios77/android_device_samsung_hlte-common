@@ -88,7 +88,10 @@ PRODUCT_COPY_FILES += \
 
 # Radio
 PRODUCT_PACKAGES += \
-    libsecnativefeature
+    libril_samsung \
+    libsecnativefeature \
+    libshim_secril \
+    rild_samsung
 
 # Ramdisk
 PRODUCT_PACKAGES += \
