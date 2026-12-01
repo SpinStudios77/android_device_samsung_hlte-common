@@ -111,7 +111,7 @@ PRODUCT_PACKAGES += \
     libshim_binder
 
 # Shipping API level
-$(call inherit-product, vendor/lineage/build/target/product/product_launched_with_j_mr2.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/product_launched_with_k.mk)
 
 # Thermal
 PRODUCT_COPY_FILES += \
