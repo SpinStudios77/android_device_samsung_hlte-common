@@ -55,6 +55,8 @@ BOARD_MKBOOTIMG_ARGS := --ramdisk_offset 0x02000000 --tags_offset 0x01e00000
 BOARD_RAMDISK_USE_XZ := true
 BOARD_CUSTOM_BOOTIMG := true
 BOARD_CUSTOM_BOOTIMG_MK := $(COMMON_PATH)/mkbootimg.mk
+# The N9005 bootloader needs QCDT v2 (Lineage 17.1 dt_image.mk always passed -2).
+BOARD_DTBTOOL_ARGS := -2
 TARGET_KERNEL_SOURCE := kernel/samsung/msm8974
 TARGET_KERNEL_CLANG_COMPILE := false
 TARGET_KERNEL_VERSION := 3.4
