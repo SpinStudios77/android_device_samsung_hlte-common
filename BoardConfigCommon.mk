@@ -70,10 +70,11 @@ ENABLE_VENDOR_RIL_SERVICE := true
 AB_OTA_UPDATER := false
 BOARD_BOOTIMAGE_PARTITION_SIZE := 11534336
 BOARD_CACHEIMAGE_PARTITION_SIZE := 314572800
-BOARD_RECOVERYIMAGE_PARTITION_SIZE := 13631488
-# Lineage recovery for Android 16 is too big for the 13 MB recovery
-# partition; this port is installed and updated with TWRP.
-TARGET_NO_RECOVERY := true
+# The recovery partition is 13631488 bytes, but Lineage recovery for
+# Android 16 is ~15.7 MB. It is still built (the OTA zip needs the recovery
+# fstab) but never flashed: this port is installed and updated with TWRP,
+# and recovery updates on boot stay off (persist.vendor.recovery_update).
+# No size is set, so the build does not check recovery.img against it.
 # system is 3584 MiB after hlte-repartition (github.com/SpinStudios77/hlte-repartition);
 # stock layout is 2304 MiB, which Android 16 + GApps does not fit.
 BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3758096384
