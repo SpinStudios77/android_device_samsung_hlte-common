@@ -142,3 +142,15 @@ $(call inherit-product, device/samsung/msm8974-common/msm8974.mk)
 # Build recovery without BOARD_RECOVERYIMAGE_PARTITION_SIZE (see BoardConfigCommon.mk):
 # the OTA zip needs the recovery fstab from it.
 PRODUCT_BUILD_RECOVERY_IMAGE := true
+
+# eBPF on the 3.4 kernel: report a supported kernel version to the BPF loaders
+# (same value html6405/zhafknight use on smdk4412) and opt in to the legacy
+# kernel path in NetBpfLoad.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.bpf.kver_override=5.4.300
+
+# Bring-up: keep logcat in /data/misc/logd so failed boots can be read from TWRP.
+ifneq ($(TARGET_BUILD_VARIANT),user)
+PRODUCT_SYSTEM_PROPERTIES += \
+    logd.logpersistd=logcatd
+endif
