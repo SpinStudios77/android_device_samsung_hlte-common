@@ -36,6 +36,10 @@ on fs
 
     mount_all /vendor/etc/fstab.qcom
 
+    # No metadata partition on this device. Android 16's aconfigd (feature
+    # flag storage) needs /metadata; a tmpfs is enough (not persistent).
+    mount tmpfs tmpfs /metadata nosuid nodev noexec size=16m,mode=0755,context=u:object_r:metadata_file:s0
+
     # Keeping following partitions outside fstab file. As user may not have
     # these partition flashed on the device. Failure to mount any partition in fstab file
     # results in failure to launch late-start class.
