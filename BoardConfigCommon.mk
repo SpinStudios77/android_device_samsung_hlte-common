@@ -19,6 +19,7 @@ include device/samsung/msm8974-common/BoardConfigCommon.mk
 COMMON_PATH := device/samsung/hlte-common
 
 TARGET_SPECIFIC_HEADER_PATH := $(COMMON_PATH)/include
+$(call soong_config_set,samsungVars,target_specific_header_path,$(COMMON_PATH)/include)
 
 BUILD_FINGERPRINT := samsung/hltexx/hlte:5.0/LRX21V/N9005XXSGBRI2:user/release-keys
 
