@@ -128,7 +128,11 @@ include vendor/samsung/hlte-common/BoardConfigVendor.mk
 # /metadata mount point (a tmpfs is mounted there, see init.target.rc)
 BOARD_USES_METADATA_PARTITION := true
 
-# Linker: libsensirion_h_2.so (temperature/humidity sensor, needed by the
-# Samsung sensors HAL blob) has text relocations. Treat only this library as
-# a pre-M (SDK 22) load so the linker accepts it; without it no sensor works.
-$(call soong_config_set,bionic_legacy,sdk_version_overrides,/system/vendor/lib/libsensirion_h_2.so=22)
+# Linker SDK overrides (space-separated path=sdk; matched against a library's
+# realpath or the executable path):
+# - libsensirion_h_2.so (temperature/humidity sensor, needed by the Samsung
+#   sensors HAL blob) has text relocations. Treat only this library as a
+#   pre-M (SDK 22) load so the linker accepts it; without it no sensor works.
+# - rild runs the Lollipop libsec-ril blob, which needs pre-P libc behaviour
+#   (e.g. sem_wait retrying on EINTR); Lineage 18.1 used rild=27 as well.
+$(call soong_config_set,bionic_legacy,sdk_version_overrides,/system/vendor/lib/libsensirion_h_2.so=22 /system/vendor/bin/hw/rild=27)
