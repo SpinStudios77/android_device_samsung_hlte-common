@@ -138,3 +138,7 @@ $(call inherit-product, vendor/samsung/hlte-common/hlte-common-vendor.mk)
 
 # Common msm8974
 $(call inherit-product, device/samsung/msm8974-common/msm8974.mk)
+
+# Build recovery without BOARD_RECOVERYIMAGE_PARTITION_SIZE (see BoardConfigCommon.mk):
+# the OTA zip needs the recovery fstab from it.
+PRODUCT_BUILD_RECOVERY_IMAGE := true

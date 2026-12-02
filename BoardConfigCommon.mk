@@ -74,7 +74,8 @@ BOARD_CACHEIMAGE_PARTITION_SIZE := 314572800
 # Android 16 is ~15.7 MB. It is still built (the OTA zip needs the recovery
 # fstab) but never flashed: this port is installed and updated with TWRP,
 # and recovery updates on boot stay off (persist.vendor.recovery_update).
-# No size is set, so the build does not check recovery.img against it.
+# No size is set, so the build does not check recovery.img against it;
+# hlte.mk sets PRODUCT_BUILD_RECOVERY_IMAGE so it is still built.
 # system is 3584 MiB after hlte-repartition (github.com/SpinStudios77/hlte-repartition);
 # stock layout is 2304 MiB, which Android 16 + GApps does not fit.
 BOARD_SYSTEMIMAGE_PARTITION_SIZE := 3758096384
