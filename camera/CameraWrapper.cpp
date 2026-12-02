@@ -33,6 +33,8 @@
 #include <hardware/camera.h>
 #include <CameraParameters.h>
 
+using android::hardware::camera::common::helper::CameraParameters;
+
 static const char DIS_DISABLE[] = "disable";
 static const char KEY_DIS[] = "dis";
 static const char KEY_SUPPORTED_VIDEO_HIGH_FRAME_RATE_MODES[] = "video-hfr-values";
@@ -119,7 +121,7 @@ static int check_vendor_module()
 static char *camera_fixup_getparams(int __attribute__((unused)) id,
     const char *settings)
 {
-    android::CameraParameters params;
+    CameraParameters params;
     params.unflatten(android::String8(settings));
 
 #ifdef LOG_PARAMETERS
@@ -127,10 +129,10 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
     params.dump();
 #endif
 
-	const char *videoSizesStr = params.get(android::CameraParameters::KEY_SUPPORTED_VIDEO_SIZES);
+	const char *videoSizesStr = params.get(CameraParameters::KEY_SUPPORTED_VIDEO_SIZES);
 	char tmpsz[strlen(videoSizesStr) + 10 + 1];
 	sprintf(tmpsz, "3840x2160,%s", videoSizesStr);
-	params.set(android::CameraParameters::KEY_SUPPORTED_VIDEO_SIZES, tmpsz);
+	params.set(CameraParameters::KEY_SUPPORTED_VIDEO_SIZES, tmpsz);
 
     /* If the vendor has HFR values but doesn't also expose that
      * this can be turned off, fixup the params to tell the Camera
@@ -159,7 +161,7 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
 char * camera_fixup_setparams(struct camera_device * device, const char * settings)
 {
     int id = CAMERA_ID(device);
-    android::CameraParameters params;
+    CameraParameters params;
     params.unflatten(android::String8(settings));
 
 #ifdef LOG_PARAMETERS
@@ -167,7 +169,7 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     params.dump();
 #endif
 
-    const char* recordingHint = params.get(android::CameraParameters::KEY_RECORDING_HINT);
+    const char* recordingHint = params.get(CameraParameters::KEY_RECORDING_HINT);
     bool isVideo = recordingHint && !strcmp(recordingHint, "true");
 
     if (isVideo) {
