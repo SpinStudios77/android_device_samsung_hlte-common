@@ -20,8 +20,22 @@
  */
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
 
 int shim_secril_mutexattr_settype(pthread_mutexattr_t* attr, int type) {
     pthread_mutexattr_init(attr);
     return pthread_mutexattr_settype(attr, type);
+}
+
+/*
+ * libsec-ril.so imports android_atomic_release_cas(), an old libcutils
+ * function that no longer exists. Same semantics as the removed
+ * <cutils/atomic.h> version: returns 0 when *ptr was old_value and has been
+ * replaced by new_value (release ordering), non-zero otherwise.
+ */
+int android_atomic_release_cas(int32_t old_value, int32_t new_value, volatile int32_t* ptr) {
+    atomic_int_least32_t* a = (atomic_int_least32_t*)ptr;
+    return !atomic_compare_exchange_strong_explicit(a, &old_value, new_value,
+                                                    memory_order_release, memory_order_relaxed);
 }
