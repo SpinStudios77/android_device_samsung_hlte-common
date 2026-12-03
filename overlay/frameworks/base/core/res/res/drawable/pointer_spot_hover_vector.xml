@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     S Pen hover pointer: a small white circle outline with a soft dark edge so
+     it stays visible on light and dark content. Android 16 uses this
+     SPOT_HOVER icon for a hovering stylus; the mouse arrow is unchanged.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M7,12a5,5 0,1 0,10 0a5,5 0,1 0,-10 0"
+        android:strokeColor="#73000000"
+        android:strokeWidth="2.6" />
+    <path
+        android:pathData="M7,12a5,5 0,1 0,10 0a5,5 0,1 0,-10 0"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.2" />
+</vector>
