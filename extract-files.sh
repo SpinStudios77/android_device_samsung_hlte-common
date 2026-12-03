@@ -56,6 +56,11 @@ function blob_fixup() {
             sed -i 's|system/etc|vendor/etc|g;
                     s|/system/lib|/vendor/lib|g' "${2}"
             ;;
+        # libandroid.so is not loadable from vendor and no symbol from it is used;
+        # the stale NEEDED entry made mm-qcamera-daemon fail to link (exit 1 loop).
+        vendor/lib/libarcsoft_nighthawk.so)
+            "${PATCHELF_0_17_2}" --remove-needed libandroid.so "${2}"
+            ;;
     esac
 }
 
