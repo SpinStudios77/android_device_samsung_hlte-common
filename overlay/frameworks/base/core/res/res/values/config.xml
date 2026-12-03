@@ -222,4 +222,8 @@
          2: gestures only for back, home and overview -->
     <integer name="config_navBarInteractionMode">2</integer>
 
+    <!-- Ring volume steps. AudioService reads this resource for STREAM_RING;
+         ro.config.ring_vol_steps is not read on Android 16. -->
+    <integer name="config_audio_ring_vol_steps">15</integer>
+
 </resources>
