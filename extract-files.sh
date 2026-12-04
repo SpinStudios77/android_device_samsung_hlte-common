@@ -41,6 +41,9 @@ function blob_fixup() {
             "${PATCHELF_0_17_2}" --add-needed libshim_camera.so "${2}"
             # target SDK 22: libmmjpeg.so (dlopened for JPEG encoding) has text relocations
             "${PATCHELF_0_17_2}" --add-needed libshim_sdk22.so "${2}"
+            # only CameraParameters is used from it; libshim_camera provides that, and
+            # the system library cannot be loaded from the sphal namespace
+            "${PATCHELF_0_17_2}" --remove-needed libcamera_client.so "${2}"
             ;;
         vendor/lib/libperipheral_client.so)
             "${PATCHELF_0_17_2}" --add-needed libshim_binder.so "${2}"
