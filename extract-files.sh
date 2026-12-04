@@ -64,6 +64,12 @@ function blob_fixup() {
         vendor/lib/libarcsoft_nighthawk.so)
             "${PATCHELF_0_17_2}" --remove-needed libandroid.so "${2}"
             ;;
+        # libvdis does use libandroid.so (ALooper and ASensor calls for the gyro-based
+        # video stabilisation), and the camera HAL failed to load from the sphal namespace
+        # because of it; AOSP's vendor libsensorndkbridge implements those NDK calls.
+        vendor/lib/libvdis.so)
+            "${PATCHELF_0_17_2}" --replace-needed libandroid.so libsensorndkbridge.so "${2}"
+            ;;
     esac
 }
 

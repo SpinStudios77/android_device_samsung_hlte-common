@@ -42,7 +42,10 @@ PRODUCT_COPY_FILES += \
     frameworks/av/services/audiopolicy/config/usb_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/usb_audio_policy_configuration.xml
 
 # Camera
+# libsensorndkbridge provides the ALooper/ASensor NDK calls of libvdis
+# (vendor code cannot load libandroid.so)
 PRODUCT_PACKAGES += \
+    libsensorndkbridge \
     libshim_camera \
     libshim_sdk22
 
