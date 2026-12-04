@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The Note 3 has square screen corners, so the space SystemUI keeps for
+         the privacy dot (dot + 20 dp) shows as a wide gap at the end of the
+         status bar. Keep a small margin so the dot still fits. -->
+    <dimen name="ongoing_appops_dot_min_padding">2dp</dimen>
+</resources>
