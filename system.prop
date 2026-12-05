@@ -67,3 +67,5 @@ wifi.interface=wlan0
 
 # Bpf
 ro.kernel.ebpf.supported=false
+# S Pen: show the hover spot under a hovering pen (AOSP default is no icon)
+ro.input.stylus_hover_spot=true
