@@ -1,0 +1,12 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Wi-Fi lives in an APEX, so its resources can only be changed by a runtime overlay.
+runtime_resource_overlay {
+    name: "WifiOverlayHlte",
+    sdk_version: "current",
+    vendor: true,
+}
