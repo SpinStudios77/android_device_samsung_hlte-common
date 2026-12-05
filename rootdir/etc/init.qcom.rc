@@ -439,7 +439,14 @@ on property:sys.boot_completed=1
 
     # Post boot services
     rm /data/system/perfd/default_values
-    start mpdecision
+
+    # mpdecision is not started: it hotplugged cores ~40 times a minute and each
+    # hotplug on this 3.4 kernel stalls every CPU for up to ~200 ms (choppy
+    # Bluetooth audio: 237 A2DP underflows/min with it, 0 without). Idle cores
+    # power-collapse anyway, so keeping them online costs little.
+    write /sys/devices/system/cpu/cpu1/online 1
+    write /sys/devices/system/cpu/cpu2/online 1
+    write /sys/devices/system/cpu/cpu3/online 1
 
     # Symlink directories to access telephony.db and preferred-apn.xml required by libsec-ril
     symlink /data/user_de/0/com.android.providers.telephony/databases /data/data/com.android.providers.telephony/databases
