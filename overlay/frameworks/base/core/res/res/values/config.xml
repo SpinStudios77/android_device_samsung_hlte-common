@@ -226,4 +226,13 @@
          ro.config.ring_vol_steps is not read on Android 16. -->
     <integer name="config_audio_ring_vol_steps">15</integer>
 
+    <!-- Vibration intensity defaults: High is the stock strength; Settings offers Low and
+         Medium below it (the vibrator HAL maps amplitude to pwm_value). -->
+    <integer name="config_defaultAlarmVibrationIntensity">3</integer>
+    <integer name="config_defaultHapticFeedbackIntensity">3</integer>
+    <integer name="config_defaultMediaVibrationIntensity">3</integer>
+    <integer name="config_defaultNotificationVibrationIntensity">3</integer>
+    <integer name="config_defaultRingVibrationIntensity">3</integer>
+    <integer name="config_defaultKeyboardVibrationIntensity">3</integer>
+
 </resources>

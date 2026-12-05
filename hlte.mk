@@ -17,9 +17,20 @@
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/languages_full.mk)
 
+# Vibrator strength: the HAL writes pwm_value = 50 * amplitude^2 (Android's Low/Medium/High
+# give 13/25/50; 50 is the stock strength, 75-100 felt too strong).
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.vendor.vibrator.amplitude_node=/sys/class/timed_output/vibrator/pwm_value \
+    ro.vendor.vibrator.amplitude_min=5 \
+    ro.vendor.vibrator.amplitude_max=50 \
+    ro.vendor.vibrator.amplitude_exp=2.0
+
 # Overlays
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay-lineage
+
+PRODUCT_PACKAGES += \
+    WifiOverlayHlte
 
 # Boot animation
 TARGET_SCREEN_HEIGHT := 1920
