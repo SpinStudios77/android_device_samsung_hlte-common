@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Wallpaper motion (parallax and zoom) starts off; Home settings can turn it on. -->
+    <bool name="config_wallpaperMotionDefault">false</bool>
+</resources>
