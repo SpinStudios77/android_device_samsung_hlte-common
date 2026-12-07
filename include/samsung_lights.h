@@ -28,6 +28,8 @@
 #define PANEL_BRIGHTNESS_NODE "/sys/devices/virtual/lcd/panel/panel/backlight"
 #define PANEL_MAX_BRIGHTNESS_NODE "/sys/class/leds/lcd-backlight/max_brightness"
 #define BUTTON_BRIGHTNESS_NODE "/sys/class/sec/sec_touchkey/brightness"
+/* The hlte touchkey driver takes 0-255 and dims the key LEDs via their supply. */
+#define VAR_BUTTON_BRIGHTNESS 1
 #define LED_BLINK_NODE "/sys/class/sec/led/led_blink"
 
 /*

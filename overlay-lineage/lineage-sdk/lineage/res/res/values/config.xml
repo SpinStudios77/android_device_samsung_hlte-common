@@ -112,6 +112,10 @@
          config to 7. -->
     <integer name="config_deviceHardwareWakeKeys">65</integer>
 
+    <!-- Button backlight control: 2 = variable brightness. The touchkey driver
+         dims the key LEDs by lowering their supply (pm8941 L13). -->
+    <integer name="config_deviceSupportsButtonBrightnessControl">2</integer>
+
     <!-- BurnIn protection. This should be enabled on devices that have OLED displays -->
     <bool name="config_enableBurnInProtection">true</bool>
 
