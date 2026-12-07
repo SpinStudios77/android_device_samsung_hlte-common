@@ -127,17 +127,19 @@
         <item>21</item>
     </integer-array>
 
-    <!-- Vibrator pattern for feedback about touching a virtual key -->
+    <!-- Vibrator pattern for feedback about touching a virtual key (the system tap;
+         the vibrator HAL has no effects, so this is the EFFECT_CLICK fallback).
+         Half of the previous 10 on / 20 off / 30 on. -->
     <integer-array name="config_virtualKeyVibePattern">
         <item>0</item>
+        <item>5</item>
         <item>10</item>
-        <item>20</item>
-        <item>30</item>
+        <item>15</item>
     </integer-array>
 
     <!-- Vibrator pattern for a very short but reliable vibration for soft keyboard tap -->
     <integer-array name="config_keyboardTapVibePattern">
-        <item>10</item>
+        <item>5</item>
     </integer-array>
 
     <!-- Vibrator pattern for feedback about booting with safe mode enabled -->
