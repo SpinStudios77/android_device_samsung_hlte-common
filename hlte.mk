@@ -17,13 +17,13 @@
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/languages_full.mk)
 
-# Vibrator strength: the HAL writes pwm_value = 9 + 41 * amplitude^2, so Android's
-# Low/Medium/High give 20/30/50 (50 is the stock strength; 75-100 felt too strong).
+# Vibrator strength: the HAL writes pwm_value = 70 + 20 * log(amplitude) / log(1.4), so
+# Android's High/Medium/Low (amplitude x1, x1/1.4, x1/1.96) give 70/50/30, floored at 10.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.vibrator.amplitude_node=/sys/class/timed_output/vibrator/pwm_value \
-    ro.vendor.vibrator.amplitude_min=9 \
-    ro.vendor.vibrator.amplitude_max=50 \
-    ro.vendor.vibrator.amplitude_exp=2.0
+    ro.vendor.vibrator.amplitude_min=10 \
+    ro.vendor.vibrator.amplitude_max=70 \
+    ro.vendor.vibrator.amplitude_log_step=20
 
 # Overlays
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay

@@ -18,11 +18,18 @@
 $(call inherit-product, device/samsung/hlte-common/nfc/product.mk)
 
 PRODUCT_PACKAGES += \
-    android.hardware.nfc@1.0-impl-bcm \
+    android.hardware.nfc@1.0-impl \
     android.hardware.nfc@1.0-service \
     nfc_nci.bcm2079x.default
 
+# The stock passthrough impl loads hw module "nfc_nci"; libhardware picks the variant from
+# ro.hardware.nfc_nci, so this selects nfc_nci.bcm2079x.default.so.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.nfc_nci=bcm2079x.default
+
+# libnfc-nci.conf is read by both the HAL and the NFC stack; the HAL then adds
+# libnfc-nci-<chip id>.conf for the chip it finds (20791b04 or 20791b05).
 PRODUCT_COPY_FILES += \
     device/samsung/hlte-common/nfc/bcm2079x/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
-    device/samsung/hlte-common/nfc/bcm2079x/libnfc-brcm-20791b04.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-brcm-20791b04.conf \
-    device/samsung/hlte-common/nfc/bcm2079x/libnfc-brcm-20791b05.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-brcm-20791b05.conf
+    device/samsung/hlte-common/nfc/bcm2079x/libnfc-brcm-20791b04.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci-20791b04.conf \
+    device/samsung/hlte-common/nfc/bcm2079x/libnfc-brcm-20791b05.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci-20791b05.conf
