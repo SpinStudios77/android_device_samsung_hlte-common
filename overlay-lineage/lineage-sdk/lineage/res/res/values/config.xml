@@ -17,7 +17,8 @@
 -->
 
 <resources>
-    <integer name="config_longPressOnHomeBehavior">7</integer>
+    <!-- Home long press: 3 - Search assistant (launch assist intent) -->
+    <integer name="config_longPressOnHomeBehavior">3</integer>
 
     <!-- Control the behavior when the user double-taps the home button.
             0 - Nothing
@@ -33,7 +34,7 @@
          This needs to match the enums in
          sdk/src/java/org/lineageos/internal/util/DeviceKeysConstants.java.
     -->
-    <integer name="config_doubleTapOnHomeBehavior">2</integer>
+    <integer name="config_doubleTapOnHomeBehavior">6</integer>
 
     <!-- Control the behavior when the user long presses the menu button.
             0 - Nothing
