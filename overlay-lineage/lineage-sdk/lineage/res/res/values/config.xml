@@ -117,6 +117,13 @@
          dims the key LEDs by lowering their supply (pm8941 L13). -->
     <integer name="config_deviceSupportsButtonBrightnessControl">2</integer>
 
+    <!-- Automatic outdoor mode (mDNIe sunlight boost). The default 12000 lux is never reached by
+         the MAX88921: measured on hlte, a phone flashlight held on the sensor reads only ~3700 lux,
+         and full auto-brightness already starts at 1500 lux. Enter outdoor mode from 3000 lux
+         (averaged over the sensor window) and leave it below 2000 lux. -->
+    <integer name="config_outdoorAmbientLux">3000</integer>
+    <integer name="config_outdoorAmbientLuxHysteresis">1000</integer>
+
     <!-- BurnIn protection. This should be enabled on devices that have OLED displays -->
     <bool name="config_enableBurnInProtection">true</bool>
 
