@@ -26,6 +26,21 @@
 # ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+# Coldboot relabels all of /sys for SELinux. With ~36k sysfs entries checked against ~470 /sys
+# file_contexts regexes, doing it on ueventd's main thread took ~21 s on Krait and held up the
+# whole boot. Spread it over the coldboot workers (one per core) instead. Listing a directory here
+# queues each of its subdirectories as a separate job, so the big subtrees are split further.
+parallel_restorecon enabled
+parallel_restorecon_dir /sys
+parallel_restorecon_dir /sys/devices
+parallel_restorecon_dir /sys/devices/virtual
+parallel_restorecon_dir /sys/devices/virtual/tty
+parallel_restorecon_dir /sys/devices/virtual/block
+# Events that arrived during coldboot are handled afterwards, each with its own recursive
+# restorecon. Serially, the ADSP firmware request waited ~7 s behind that backlog while init sat
+# in "write /sys/kernel/boot_adsp/boot 1". Handle independent devices in parallel.
+parallel_ueventd_main_loop enabled
+
 # the DIAG device node is not world writable/readable.
 /dev/diag                 0660   system     oem_2950
 
@@ -180,7 +195,7 @@
 /dev/uio1                 0660   system     system
 /dev/uio2                 0660   system     system
 
-v/ppp                  0660   radio      vpn
+/dev/ppp                  0660   radio      vpn
 
 # for usb printer
 /dev/bus/usb/*         0660        system        usb
@@ -240,13 +255,11 @@ v/ppp                  0660   radio      vpn
 /dev/uartcc               0660    nfc       nfc
 
 # sysfs iio event
-/sys/devices/f9927000.i2c/i2c-5/5-0024/iio:device*                                      0664   system     radio
-/sys/devices/f9927000.i2c/i2c-5/5-0024/iio:device* enable                               0660   system     radio
+/sys/devices/f9927000.i2c/i2c-5/5-0024/iio:device* enable                              0660   system     radio
 /sys/devices/f9927000.i2c/i2c-5/5-0024/iio:device* in_grip0_input                       0660   system     radio
 
 
-/sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device*                                      0664   system     radio
-/sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device* enable                               0660   system     radio
+/sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device* enable                              0660   system     radio
 /sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device* prox_enable                          0660   system     radio
 /sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device* delay                                0660   system     radio
 /sys/devices/f9927000.i2c/i2c-5/5-0039/iio:device* prox_delay                           0660   system     radio
