@@ -41,11 +41,15 @@
          Zone N + 1     array[N] <= LUX < infinity
 
          Must be overridden in platform specific overlays -->
+    <!-- The panel's maximum is modest, so reach it early: measured on hlte, a phone flashlight
+         held on the sensor reads ~3700 lux and only gave 0.91 of full brightness with the old
+         5000 lux top step. Full brightness now starts at 1500 lux (bright room by a window,
+         shade outdoors). -->
     <integer-array name="config_autoBrightnessLevels">
         <item>15</item>
         <item>150</item>
-        <item>1000</item>
-        <item>5000</item>
+        <item>600</item>
+        <item>1500</item>
     </integer-array>
 
     <!-- Array of output values for LCD backlight corresponding to the LUX values
@@ -55,9 +59,39 @@
     <integer-array name="config_autoBrightnessLcdBacklightValues">
         <item>20</item>
         <item>80</item>
-        <item>130</item>
-        <item>190</item>
+        <item>150</item>
+        <item>220</item>
         <item>255</item>
+    </integer-array>
+
+    <!-- Auto-brightness hysteresis. The AOSP defaults (+10% to brighten, -20% to darken at any
+         light level) make the MAX88921 RGB sensor's noisy readings change the brightness all the
+         time. Samsung's stock firmware (N9005 XXSGBPL6, config_dynamicAutoBrightness*Hysteresis*)
+         uses separate up/down lux curves: around 50 lux it only brightens above ~150 lux and only
+         darkens below ~5 lux. Keep that idea with somewhat narrower bands so it still adapts.
+         Thresholds are in permille of the current ambient lux, one per zone of
+         config_ambientThresholdLevels (zones: <10, 10-100, 100-1000, 1000-5000, >5000 lux). -->
+    <integer-array name="config_ambientThresholdLevels">
+        <item>10</item>
+        <item>100</item>
+        <item>1000</item>
+        <item>5000</item>
+    </integer-array>
+
+    <integer-array name="config_ambientBrighteningThresholds">
+        <item>1500</item>
+        <item>1000</item>
+        <item>800</item>
+        <item>600</item>
+        <item>500</item>
+    </integer-array>
+
+    <integer-array name="config_ambientDarkeningThresholds">
+        <item>700</item>
+        <item>750</item>
+        <item>750</item>
+        <item>700</item>
+        <item>600</item>
     </integer-array>
 
     <!-- Minimum screen brightness allowed by the power manager. -->
