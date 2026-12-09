@@ -162,9 +162,3 @@ PRODUCT_BUILD_RECOVERY_IMAGE := true
 # kernel path in NetBpfLoad.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.bpf.kver_override=5.4.300
-
-# Bring-up: keep logcat in /data/misc/logd so failed boots can be read from TWRP.
-ifneq ($(TARGET_BUILD_VARIANT),user)
-PRODUCT_SYSTEM_PROPERTIES += \
-    logd.logpersistd=logcatd
-endif

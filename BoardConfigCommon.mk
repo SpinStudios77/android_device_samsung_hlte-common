@@ -46,7 +46,9 @@ DEVICE_MANIFEST_FILE += $(COMMON_PATH)/manifest.xml
 
 # Kernel
 BOARD_KERNEL_BASE := 0x00000000
-BOARD_KERNEL_CMDLINE := console=null androidboot.hardware=qcom user_debug=23 msm_rtb.filter=0x37 ehci-hcd.park=3
+# No user_debug (user-space fault reports) or msm_rtb.filter (register trace buffer):
+# both are debug aids the kernel no longer builds in.
+BOARD_KERNEL_CMDLINE := console=null androidboot.hardware=qcom ehci-hcd.park=3
 # Bring-up: permissive until the 23.2 sepolicy is done. Revert this commit after.
 BOARD_KERNEL_CMDLINE += androidboot.selinux=permissive
 BOARD_KERNEL_IMAGE_NAME := zImage
