@@ -71,6 +71,7 @@ PRODUCT_PACKAGES += \
 # Face unlock: LibreMobileOS software face unlock (front camera + TensorFlow Lite, open source).
 # The recognition runs in system_server, which loads libtensorflowlite_jni from /system/lib.
 PRODUCT_PACKAGES += \
+    FaceUnlockSettingsOverlayHlte \
     LMOFaceUnlock \
     libtensorflowlite_jni
 

@@ -1,0 +1,14 @@
+//
+// Copyright (C) 2022 Paranoid Android
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Face unlock texts for Settings (AOSP leaves the enrollment introduction strings empty for
+// devices to provide). From Paranoid Android via LibreMobileOS (FaceUnlockSettingsOverlay).
+runtime_resource_overlay {
+    name: "FaceUnlockSettingsOverlayHlte",
+    product_specific: true,
+    sdk_version: "current",
+}
