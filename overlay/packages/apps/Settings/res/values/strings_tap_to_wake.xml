@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- Tap to wake keeps the touchscreen powered while the screen is off: say so. -->
+    <string name="tap_to_wake_summary">Double-tap anywhere on the screen to wake device. Uses more battery: the touchscreen stays on while the screen is off.</string>
+</resources>

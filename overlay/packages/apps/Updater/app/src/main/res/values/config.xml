@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Lineage recovery for Android 16 does not fit hlte's 13 MB recovery partition (the port
+         uses TWRP), so the setup wizard skips its "update Lineage recovery" page. -->
+    <bool name="config_hideRecoveryUpdate">true</bool>
+</resources>

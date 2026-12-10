@@ -271,4 +271,11 @@
     <integer name="config_defaultRingVibrationIntensity">3</integer>
     <integer name="config_defaultKeyboardVibrationIntensity">3</integer>
 
+    <!-- Trebuchet shows notification dots: grant its notification listener access by default. -->
+    <string name="config_defaultListenerAccessPackages" translatable="false">com.android.launcher3</string>
+
+    <!-- Double tap to wake (LOLZ doubletap2wake). Settings > Display > Tap to wake; the power
+         HAL writes /sys/android_touch/doubletap2wake (qtipower tap_to_wake_node). -->
+    <bool name="config_supportDoubleTapWake">true</bool>
+
 </resources>

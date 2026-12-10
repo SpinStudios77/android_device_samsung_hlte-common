@@ -138,3 +138,6 @@ BOARD_USES_METADATA_PARTITION := true
 # - rild runs the Lollipop libsec-ril blob, which needs pre-P libc behaviour
 #   (e.g. sem_wait retrying on EINTR); Lineage 18.1 used rild=27 as well.
 $(call soong_config_set,bionic_legacy,sdk_version_overrides,/system/vendor/lib/libsensirion_h_2.so=22 /system/vendor/bin/hw/rild=27)
+
+# Power HAL: double tap to wake toggles LOLZ's doubletap2wake
+$(call soong_config_set,qtipower,tap_to_wake_node,/sys/android_touch/doubletap2wake)

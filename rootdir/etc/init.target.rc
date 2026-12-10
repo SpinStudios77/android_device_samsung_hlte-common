@@ -146,6 +146,10 @@ on post-fs-data
 
 on boot
 
+# Double tap to wake: written by the power HAL (system)
+    chown system system /sys/android_touch/doubletap2wake
+    chmod 0664 /sys/android_touch/doubletap2wake
+
 # MUIC
     chown radio system /sys/class/sec/switch/usb_sel
     chown radio system /sys/class/sec/switch/usb_state

@@ -7,4 +7,7 @@
 <resources>
     <!-- The hardware menu key opens recent apps (Action.APP_SWITCH); long press opens the menu. -->
     <integer name="def_key_menu_action">2</integer>
+
+    <!-- Light the touch keys only when they are pressed, not on every screen touch. -->
+    <bool name="def_button_backlight_only_when_pressed">true</bool>
 </resources>

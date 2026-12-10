@@ -162,3 +162,8 @@ PRODUCT_BUILD_RECOVERY_IMAGE := true
 # kernel path in NetBpfLoad.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.bpf.kver_override=5.4.300
+
+# Data roaming and the storage manager start off
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.com.android.dataroaming=false \
+    ro.storage_manager.enabled=false

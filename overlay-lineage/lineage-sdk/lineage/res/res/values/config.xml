@@ -138,4 +138,12 @@
         <item>org.lineageos.settings.device.KeyHandler</item>
         <item>org.lineageos.lineageparts.gestures.KeyHandler</item>
     </string-array>
+
+    <!-- LiveDisplay "Reduce power consumption" (CABC) starts off. -->
+    <bool name="config_defaultCABC">false</bool>
+
+    <!-- Prevent accidental wake-up (pocket detection) with the proximity sensor: offered in
+         Settings and on by default. -->
+    <bool name="config_proximityCheckOnWake">true</bool>
+    <bool name="config_proximityCheckOnWakeEnabledByDefault">true</bool>
 </resources>
