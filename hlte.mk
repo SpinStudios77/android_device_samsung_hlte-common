@@ -68,6 +68,15 @@ PRODUCT_AAPT_PREF_CONFIG := xxhdpi
 PRODUCT_PACKAGES += \
     SamsungDoze
 
+# Face unlock: LibreMobileOS software face unlock (front camera + TensorFlow Lite, open source).
+# The recognition runs in system_server, which loads libtensorflowlite_jni from /system/lib.
+PRODUCT_PACKAGES += \
+    LMOFaceUnlock \
+    libtensorflowlite_jni
+
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.biometrics.face.xml:$(TARGET_COPY_OUT_SYSTEM)/etc/permissions/android.hardware.biometrics.face.xml
+
 # FlipFlap
 PRODUCT_PACKAGES += \
     FlipFlap
