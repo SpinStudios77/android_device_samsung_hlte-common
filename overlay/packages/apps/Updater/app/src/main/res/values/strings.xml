@@ -16,9 +16,10 @@
 -->
 <resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
 
-    <string name="updater_server_url" translatable="false">https://ota.html6405.com/{device}/LOS20/{device}.json</string>
+    <!-- The hlte LineageOS 23.2 update feed (see device/samsung/hlte/updater/README.md). -->
+    <string name="updater_server_url" translatable="false">https://raw.githubusercontent.com/SpinStudios77/android_device_samsung_hlte/lineage-23.2/updater/{device}.json</string>
 
-    <string name="menu_changelog_url" translatable="false">https://forum.xda-developers.com/t/rom-unofficial-13-lineageos-20-0-for-samsung-galaxy-note-3-hlte-h3gduoschn.4519389/post-87733953</string>
+    <string name="menu_changelog_url" translatable="false">https://github.com/SpinStudios77/android_device_samsung_hlte/releases</string>
 
 </resources>
 
