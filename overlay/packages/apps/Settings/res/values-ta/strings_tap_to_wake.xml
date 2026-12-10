@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- Tap to wake: summary plus a battery warning (built from Settings' own translations of
+         tap_to_wake_summary and doze_always_on_summary). -->
+    <string name="tap_to_wake_summary">"சாதனத்தை இயக்க, திரையின் எந்த இடத்திலும் இருமுறை தட்டவும்"\n"பேட்டரியை அதிகமாகப் பயன்படுத்தும்"</string>
+</resources>

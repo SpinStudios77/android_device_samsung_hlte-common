@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- Tap to wake: summary plus a battery warning (built from Settings' own translations of
+         tap_to_wake_summary and doze_always_on_summary). -->
+    <string name="tap_to_wake_summary">"ডিভাইচটোক সাৰ পোৱাবলৈ স্ক্ৰীনৰ যিকোনো স্থানত দুবাৰ টিপক"\n"বেটাৰীৰ বৰ্ধিত ব্যৱহাৰ"</string>
+</resources>
