@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Ship with the equalizer and other audio effects off; users can turn them on in AudioFX. -->
+    <bool name="config_audiofxEnabledByDefault">false</bool>
+</resources>
