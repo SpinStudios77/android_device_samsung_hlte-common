@@ -25,6 +25,10 @@ ro.config.alarm_vol_steps=15
 # Camera
 camera2.portability.force_api=1
 
+# Display: Night Light tinted in hardware (KCAL) by LiveDisplay, not with a SurfaceFlinger
+# color matrix, which HWC 1.5 can't apply (it forces GPU composition of every frame)
+ro.livedisplay.night_light_hw=true
+
 # Dalvik heap
 dalvik.vm.heapstartsize=16m
 dalvik.vm.heapgrowthlimit=192m
