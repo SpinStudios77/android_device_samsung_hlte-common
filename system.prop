@@ -32,7 +32,9 @@ ro.livedisplay.night_light_hw=true
 # Dalvik heap
 dalvik.vm.heapstartsize=16m
 dalvik.vm.heapgrowthlimit=192m
-dalvik.vm.heapsize=512m
+# 384m, not 512m: ART reserves twice this in every 32-bit process (incl. system_server); 512m
+# left system_server's address space so full that allocations failed and it crashed.
+dalvik.vm.heapsize=384m
 dalvik.vm.heaptargetutilization=0.75
 dalvik.vm.heapminfree=2m
 dalvik.vm.heapmaxfree=8m
