@@ -29,4 +29,12 @@
          slider drag textures; keep brightness/volume slider drags silent. -->
     <bool name="config_sliderHapticsEnabled">false</bool>
 
+    <!-- Lock screen shortcuts. AOSP defaults to Device controls (Google Home) and Wallet, which
+         are unavailable without those Google apps, so the lock screen showed no shortcuts.
+         Users can still change them in Wallpaper & style. -->
+    <string-array name="config_keyguardQuickAffordanceDefaults" translatable="false">
+        <item>bottom_start:flashlight</item>
+        <item>bottom_end:camera</item>
+    </string-array>
+
 </resources>
