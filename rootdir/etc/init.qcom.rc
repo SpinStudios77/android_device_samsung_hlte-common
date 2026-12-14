@@ -428,12 +428,16 @@ on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 79000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 10000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_slack 30000
-    write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1497600
+    write /sys/devices/system/cpu/cpufreq/interactive/hispeed_freq 1190400
     # Scrolling was janky (11-19% janky frames with real touches) because the governor
     # ramped too slowly; this tuning measured best without touch boost. The Adreno
     # idler (LOLZ) also delayed GPU clock-ups.
+    # The first jump goes to 1.19 GHz, not 1.5 GHz, and I/O wait is not load: same
+    # scrolling jank (Settings/app drawer kernel-touch runs, 2026-12-14) but 1% of
+    # idle time at >= 1.5 GHz instead of 22-28%, as every short background burst
+    # used to jump to 1.5 GHz and stay there for min_sample_time.
     write /sys/module/adreno_idler/parameters/adreno_idler_active N
-    write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 1
+    write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 0
 
     write /sys/module/msm_thermal/core_control/enabled 1
 
