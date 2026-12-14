@@ -36,6 +36,10 @@ PRODUCT_PACKAGES += \
 TARGET_SCREEN_HEIGHT := 1920
 TARGET_SCREEN_WIDTH := 1080
 
+# OTA: grow /system after flashing (the image is built for the 16 GB model's partition)
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/releasetools/resize_system.sh:install/bin/resize_system.sh
+
 # Audio
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/audio/audio_effects.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_effects.xml \

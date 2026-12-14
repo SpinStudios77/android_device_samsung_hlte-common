@@ -81,9 +81,11 @@ BOARD_CACHEIMAGE_PARTITION_SIZE := 314572800
 # and recovery updates on boot stay off (persist.vendor.recovery_update).
 # No size is set, so the build does not check recovery.img against it;
 # hlte.mk sets PRODUCT_BUILD_RECOVERY_IMAGE so it is still built.
-# system is 3584 MiB after hlte-repartition (github.com/SpinStudios77/hlte-repartition);
-# stock layout is 2304 MiB, which Android 16 + GApps does not fit.
-BOARD_SYSTEMIMAGE_PARTITION_SIZE := 2415919104
+# Stock layout: /system is 2256 MiB on the 16 GB N9005 and 2304 MiB on 32 GB and larger models.
+# The image is built for the smaller one so the zip installs on every model; releasetools.py
+# then grows the filesystem to fill bigger partitions (releasetools/resize_system.sh).
+BOARD_SYSTEMIMAGE_PARTITION_SIZE := 2365587456
+TARGET_RELEASETOOLS_EXTENSIONS := $(COMMON_PATH)
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 28334583808
 BOARD_CACHEIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_FLASH_BLOCK_SIZE := 131072
