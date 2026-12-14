@@ -28,6 +28,8 @@ camera2.portability.force_api=1
 # Display: Night Light tinted in hardware (KCAL) by LiveDisplay, not with a SurfaceFlinger
 # color matrix, which HWC 1.5 can't apply (it forces GPU composition of every frame)
 ro.livedisplay.night_light_hw=true
+# Same for Extra dim (reduce bright colors)
+ro.livedisplay.extra_dim_hw=true
 
 # Dalvik heap
 dalvik.vm.heapstartsize=16m
