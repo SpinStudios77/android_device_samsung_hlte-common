@@ -119,24 +119,26 @@ void bitmaps(const Gray &g, std::vector<uint8_t> *tb, std::vector<uint8_t> *eb) 
 /*
  * Brief: count mismatching trusted bits between two bitmaps for one shift.
  * Params: w/h - bitmap size; t1/e1 - reference bitmaps; t2/e2 - test bitmaps;
- *         sx/sy - the test bitmap is read at (x + sx, y + sy).
+ *         sx/sy - the test bitmap is read at (x + sx, y + sy);
+ *         ystep - compare every ystep-th row (2 on the largest level for speed).
  * Returns: the mismatch count over the overlapping area, scaled to the full
  *          area so that different shifts compare fairly.
  */
 uint64_t mismatch(int w, int h, const std::vector<uint8_t> &t1, const std::vector<uint8_t> &e1,
-                  const std::vector<uint8_t> &t2, const std::vector<uint8_t> &e2, int sx, int sy) {
+                  const std::vector<uint8_t> &t2, const std::vector<uint8_t> &e2, int sx, int sy,
+                  int ystep) {
     int x0 = std::max(0, -sx), x1 = std::min(w, w - sx);
     int y0 = std::max(0, -sy), y1 = std::min(h, h - sy);
     if (x1 <= x0 || y1 <= y0)
         return UINT64_MAX;
     uint64_t err = 0;
-    for (int y = y0; y < y1; y++) {
+    for (int y = y0; y < y1; y += ystep) {
         const uint8_t *a = &t1[(size_t)y * w], *ae = &e1[(size_t)y * w];
         const uint8_t *b = &t2[(size_t)(y + sy) * w + sx], *be = &e2[(size_t)(y + sy) * w + sx];
         for (int x = x0; x < x1; x++)
             err += (a[x] ^ b[x]) & ae[x] & be[x];
     }
-    uint64_t area = (uint64_t)(x1 - x0) * (y1 - y0);
+    uint64_t area = (uint64_t)(x1 - x0) * ((y1 - y0 + ystep - 1) / ystep);
     return err * ((uint64_t)w * h) / area;
 }
 
@@ -253,14 +255,15 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy) {
             if (l == levels - 1)
                 sx = sy = 0;
             /* The centre goes first and wins ties: no evidence, no move. */
+            const int ystep = l == 0 ? 2 : 1;
             int bx = sx, by = sy;
-            uint64_t best = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te, sx, sy);
+            uint64_t best = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te, sx, sy, ystep);
             for (int oy = -1; oy <= 1; oy++) {
                 for (int ox = -1; ox <= 1; ox++) {
                     if (!ox && !oy)
                         continue;
                     uint64_t e = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te,
-                                          sx + ox, sy + oy);
+                                          sx + ox, sy + oy, ystep);
                     if (e < best) {
                         best = e;
                         bx = sx + ox;
@@ -346,7 +349,7 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
      * seams, but nothing crosses a strong edge. A plain blur let the shadow lift of
      * dark objects (monitor bezel, lamp shade) glow onto the wall around them.
      */
-    const int r = std::max(2, lw / 100);
+    const int r = clampi(lw / 100, 2, 7);
     std::vector<int> spatial(2 * r + 1);
     for (int k = -r; k <= r; k++)
         spatial[k + r] = (int)(256.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))) + 0.5);
@@ -359,18 +362,19 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
             for (int x = 0; x < lw; x++) {
                 size_t j = (size_t)y * lw + x;
                 int g0 = guide[j];
-                int64_t norm = 0, acc[3] = {0, 0, 0};
+                /* 32-bit: taps <= 256*256, weights <= 2048, 2r+1 taps: fits for r <= 7 */
+                int32_t norm = 0, acc[3] = {0, 0, 0};
                 for (int k = -r; k <= r; k++) {
                     int xx = pass ? x : clampi(x + k, 0, lw - 1);
                     int yy = pass ? clampi(y + k, 0, lh - 1) : y;
                     size_t jj = (size_t)yy * lw + xx;
-                    int64_t wk = (int64_t)spatial[k + r] * rangeLut[abs(g0 - guide[jj])];
+                    int32_t wk = (spatial[k + r] * rangeLut[abs(g0 - guide[jj])]) >> 4;
                     norm += wk;
                     for (int i = 0; i < count; i++)
                         acc[i] += wk * src[i][jj];
                 }
                 for (int i = 0; i < count; i++)
-                    dst[i][j] = (int32_t)(acc[i] / norm);  /* norm >= centre tap > 0 */
+                    dst[i][j] = norm > 0 ? acc[i] / norm : src[i][j];
             }
         }
     }
@@ -420,24 +424,27 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
             int g = (yr0[1][x0] + yr0[1][x0 + 1] + yr1[1][x0] + yr1[1][x0 + 1] + 2) >> 2;
             const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
                                      (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
-            const int bil[4] = { (256 - tx) * (256 - ty), tx * (256 - ty),
-                                 (256 - tx) * ty, tx * ty };
-            int64_t wk[4], sumw = 0;
+            /* bilinear factors 0..256 (16 * 16 bits >> 8), range 0..256: wk <= 65536 */
+            const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
+                                     ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
+            int32_t wk[4], sumw = 0;
             for (int k = 0; k < 4; k++) {
-                wk[k] = (int64_t)bil[k] * rangeLut[abs(g - guide[node[k]])];
+                wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
                 sumw += wk[k];
             }
-            if (sumw < 256) {  /* no block resembles these pixels: plain bilinear */
+            if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
                 sumw = 0;
                 for (int k = 0; k < 4; k++)
-                    sumw += (wk[k] = bil[k]);
+                    sumw += (wk[k] = bil[k] << 8);
             }
+            /* one reciprocal instead of a division per frame (no fast divide on Krait) */
+            const uint32_t inv = (1u << 30) / (uint32_t)sumw;
             int pw[3];
             for (int i = 0; i < count; i++) {
-                int64_t a = 0;
+                int32_t a = 0;  /* <= 4 * 65536 * 4096 = 2^30 */
                 for (int k = 0; k < 4; k++)
                     a += wk[k] * wmap[i][node[k]];
-                pw[i] = (int)(a / sumw);
+                pw[i] = (int)(((uint64_t)(uint32_t)a * inv) >> 30);
             }
             for (int px = 0; px < 2; px++) {
                 int acc0 = 0, acc1 = 0;
