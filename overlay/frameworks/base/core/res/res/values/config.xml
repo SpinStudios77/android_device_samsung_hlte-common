@@ -163,11 +163,11 @@
 
     <!-- Vibrator pattern for feedback about touching a virtual key (the system tap;
          the vibrator HAL has no effects, so this is the EFFECT_CLICK fallback): the
-         capacitive Menu/Back keys and the navigation bar buttons. One 5 ms pulse
-         (was 5 on / 10 off / 15 on, a double buzz). -->
+         capacitive Menu/Back keys and the navigation bar buttons. One 15 ms pulse
+         (was 5 on / 10 off / 15 on, a double buzz; 5 ms alone felt too weak). -->
     <integer-array name="config_virtualKeyVibePattern">
         <item>0</item>
-        <item>5</item>
+        <item>15</item>
     </integer-array>
 
     <!-- Vibrator pattern for a very short but reliable vibration for soft keyboard tap -->
