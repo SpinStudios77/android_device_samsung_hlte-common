@@ -50,6 +50,75 @@ struct Frame {
 bool copyNv16(const uint8_t *data, size_t size, int width, int height, Frame *out);
 
 /*
+ * Translation estimator against one reference frame, with median threshold
+ * bitmaps (exposure independent) on a luma pyramid. The reference is
+ * prepared once and any number of frames can then be measured against it.
+ */
+class Aligner {
+  public:
+    /*
+     * Brief: prepare a reference frame (its pyramid and bitmaps).
+     * Params: ref - the reference (only its luma is read; it may be freed afterwards).
+     * Returns: nothing.
+     */
+    void setReference(const Frame &ref);
+
+    /*
+     * Brief: shift of a frame relative to the reference.
+     * Params: f - the frame (same size as the reference); dx/dy - out: offset to add
+     *         to reference coordinates to read the same scene point in f (even
+     *         numbers; 0 when the reference is too flat to measure).
+     * Returns: nothing.
+     */
+    void shiftOf(const Frame &f, int *dx, int *dy) const;
+
+  private:
+    int mLevels = 0;
+    bool mFlat = true;
+    std::vector<int> mW, mH;                       /* per level size */
+    std::vector<std::vector<uint8_t>> mTb, mEb;    /* per level threshold/exclusion bitmaps */
+};
+
+/*
+ * Multi-frame noise reduction ("night" shots): frames taken at the same
+ * exposure are aligned to the first one and averaged, with areas that moved
+ * left out (ghost rejection), then the chroma gets a light edge-aware
+ * smoothing. Frames are added as they arrive, so only the first frame and the
+ * running sums are kept.
+ */
+class NightMerger {
+  public:
+    /*
+     * Brief: start a merge with its reference (first) frame.
+     * Params: ref - the reference, moved in.
+     * Returns: nothing.
+     */
+    void start(Frame &&ref);
+
+    /*
+     * Brief: align one more frame to the reference and add it to the sums.
+     * Params: f - a frame of the same size.
+     * Returns: the frame's shift, for logging (dx, dy).
+     */
+    void add(const Frame &f, int *dx, int *dy);
+
+    /*
+     * Brief: average the sums, smooth the chroma noise and hand the result over
+     *        (the merger is empty afterwards).
+     * Params: out - receives the merged image.
+     * Returns: how many frames went into the merge.
+     */
+    int finish(Frame *out);
+
+  private:
+    Frame mRef;
+    Aligner mAligner;
+    int mFrames = 0;
+    std::vector<uint16_t> mSumY, mSumU, mSumV;  /* per pixel / chroma sample */
+    std::vector<uint8_t> mCount;                /* frames used, per 2x2 block */
+};
+
+/*
  * Brief: estimate the translation of each frame relative to a reference frame,
  *        with median threshold bitmaps (exposure independent).
  * Params: frames/count - the bracket; ref - index of the reference frame;

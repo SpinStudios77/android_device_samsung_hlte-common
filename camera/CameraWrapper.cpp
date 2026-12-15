@@ -98,36 +98,50 @@ static struct hw_module_methods_t camera_module_methods = {
  * the wrapper offers one on the back camera and turns it into this command.
  */
 #define CAMERA_CMD_SET_HDR_SHOT 1014
+/*
+ * Samsung low-light shot (sendCommand 0x4f0, arg1 1 = start, 0 = reset). With it
+ * set, the next setParameters makes the HAL capture NIGHT_FRAMES frames at the
+ * same exposure, also uncompressed; Samsung's app averaged them. The wrapper
+ * offers it as the standard "night" scene mode.
+ */
+#define CAMERA_CMD_SET_LOW_LIGHT_SHOT 1264
 #define BACK_CAMERA_ID 0
 static const char SCENE_MODE_HDR[] = "hdr";
-static bool gHdrShot[2] = { false, false };
+static const char SCENE_MODE_NIGHT[] = "night";
+
+/* Multi-frame still capture modes, chosen by the app through the scene mode. */
+enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT };
+static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 
 /*
- * One HDR still capture. In HDR shot mode the HAL answers takePicture with
- * HDR_FRAMES uncompressed frames (picture format yuv422sp) on the
- * compressed-image callback. The wrapper keeps them, and a worker thread
- * fuses them (HdrFusion.cpp) and sends the app one JPEG instead.
+ * One multi-frame still capture. In HDR or low-light shot mode the HAL answers
+ * takePicture with several uncompressed frames (picture format yuv422sp) on
+ * the compressed-image callback. The wrapper keeps them, and a worker thread
+ * merges them (HdrFusion.cpp) and sends the app one JPEG instead.
  */
 #define HDR_FRAMES 3
 /* Reference (0 EV) frame of the -2, 0, +2 EV bracket. */
 #define HDR_REF_FRAME 1
-/* After the first frame, how long to wait for the rest before fusing what came. */
-#define HDR_FRAME_WAIT_MS 4000
+#define NIGHT_FRAMES 5
+/* How long to wait for the next frame before merging what came. */
+#define SHOT_FRAME_WAIT_MS 4000
 
-struct HdrCapture {
+struct ShotCapture {
     std::mutex lock;
     std::condition_variable cond;
+    ShotMode mode = SHOT_NORMAL; /* mode of the capture in progress */
     bool armed = false;      /* a capture is collecting frames */
+    int expected = 0;        /* frames the HAL will send */
     int owed = 0;            /* HAL frames of this capture not seen yet (swallowed) */
     int received = 0;        /* frames kept so far */
     int width = 0;           /* picture size */
     int height = 0;
     int quality = 95;        /* jpeg-quality */
     int rotation = 0;        /* rotation (EXIF orientation) */
-    hdr::Frame bracket[HDR_FRAMES];
+    std::deque<hdr::Frame> frames;  /* kept frames the worker hasn't taken yet */
     std::thread worker;
 };
-static HdrCapture gHdr;
+static ShotCapture gShot;
 
 /*
  * Module API 2.4 (the devices stay HALv1) so that the provider offers
@@ -369,18 +383,24 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
         params.set(KEY_SUPPORTED_VIDEO_HIGH_FRAME_RATE_MODES, tmp);
     }
 
-    /* Offer the HDR shot mode as the standard "hdr" scene mode (back camera). */
+    /*
+     * Offer the HDR and low-light shot modes as the standard "hdr" and "night"
+     * scene modes (back camera).
+     */
     if (id == BACK_CAMERA_ID) {
         const char *scenes = params.get(CameraParameters::KEY_SUPPORTED_SCENE_MODES);
-        if (scenes && !strstr(scenes, SCENE_MODE_HDR)) {
-            android::String8 withHdr(scenes);
-            withHdr.append(",");
-            withHdr.append(SCENE_MODE_HDR);
-            params.set(CameraParameters::KEY_SUPPORTED_SCENE_MODES, withHdr.c_str());
+        android::String8 list(scenes ? scenes : CameraParameters::SCENE_MODE_AUTO);
+        for (const char *mode : { SCENE_MODE_HDR, SCENE_MODE_NIGHT }) {
+            if (!strstr(list.c_str(), mode)) {
+                list.append(",");
+                list.append(mode);
+            }
         }
-        if (gHdrShot[id]) {
-            params.set(CameraParameters::KEY_SCENE_MODE, SCENE_MODE_HDR);
-            /* The HAL switches to yuv422sp for the bracket; the app still gets a JPEG. */
+        params.set(CameraParameters::KEY_SUPPORTED_SCENE_MODES, list.c_str());
+        if (gShotMode[id] != SHOT_NORMAL) {
+            params.set(CameraParameters::KEY_SCENE_MODE,
+                       gShotMode[id] == SHOT_HDR ? SCENE_MODE_HDR : SCENE_MODE_NIGHT);
+            /* The HAL switches to yuv422sp for the burst; the app still gets a JPEG. */
             params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
         }
     }
@@ -417,19 +437,32 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     }
 
     /*
-     * The "hdr" scene mode is the wrapper's: the HAL gets "auto" plus the HDR
-     * shot command, sent before these parameters so that the HAL's AE bracket
-     * setup (done while applying them) sees it. Photos only.
+     * The "hdr" and "night" scene modes are the wrapper's: the HAL gets "auto"
+     * plus the HDR or low-light shot command, sent before these parameters so
+     * that the HAL's burst setup (done while applying them) sees it. Photos only.
      */
     const char *scene = params.get(CameraParameters::KEY_SCENE_MODE);
-    bool hdrScene = scene && !strcmp(scene, SCENE_MODE_HDR);
-    if (hdrScene)
+    ShotMode want = SHOT_NORMAL;
+    if (scene && !strcmp(scene, SCENE_MODE_HDR))
+        want = SHOT_HDR;
+    else if (scene && !strcmp(scene, SCENE_MODE_NIGHT))
+        want = SHOT_NIGHT;
+    if (want != SHOT_NORMAL)
         params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
-    bool wantHdr = hdrScene && !isVideo && id == BACK_CAMERA_ID;
-    if (id < 2 && wantHdr != gHdrShot[id]) {
-        int rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, wantHdr ? 1 : 0, 0);
-        ALOGI("%s: HDR shot mode %s: %d", __FUNCTION__, wantHdr ? "on" : "off", rc);
-        gHdrShot[id] = wantHdr;
+    if (isVideo || id != BACK_CAMERA_ID)
+        want = SHOT_NORMAL;
+    if (id < 2 && want != gShotMode[id]) {
+        if (gShotMode[id] == SHOT_HDR)
+            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 0, 0);
+        else if (gShotMode[id] == SHOT_NIGHT)
+            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 0, 0);
+        int rc = 0;
+        if (want == SHOT_HDR)
+            rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 1, 0);
+        else if (want == SHOT_NIGHT)
+            rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 1, 0);
+        ALOGI("%s: shot mode %d -> %d: %d", __FUNCTION__, gShotMode[id], want, rc);
+        gShotMode[id] = want;
     }
 
     android::String8 strParams = params.flatten();
@@ -448,70 +481,121 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
 }
 
 /*******************************************************************
- * HDR still capture (see HdrCapture)
+ * Multi-frame still capture (see ShotCapture)
  *******************************************************************/
 
 /*
- * Brief: wait for a running HDR worker to finish (it may still deliver a JPEG).
+ * Brief: wait for a running capture worker to finish (it may still deliver a JPEG).
  * Params: none.
  * Returns: nothing.
  */
-static void hdr_join_worker()
+static void shot_join_worker()
 {
-    if (gHdr.worker.joinable() && gHdr.worker.get_id() != std::this_thread::get_id())
-        gHdr.worker.join();
+    if (gShot.worker.joinable() && gShot.worker.get_id() != std::this_thread::get_id())
+        gShot.worker.join();
 }
 
 /*
- * Brief: worker of one HDR capture: wait for the bracket (or HDR_FRAME_WAIT_MS),
- *        align and fuse the frames, encode a JPEG and send it to the app as the
- *        compressed image.
- * Params: none (uses gHdr).
+ * Brief: take the next kept frame, waiting up to SHOT_FRAME_WAIT_MS for it.
+ * Params: f - receives the frame.
+ * Returns: false when no more frame came (the capture is then closed).
+ */
+static bool shot_next_frame(hdr::Frame *f)
+{
+    std::unique_lock<std::mutex> lock(gShot.lock);
+    gShot.cond.wait_for(lock, std::chrono::milliseconds(SHOT_FRAME_WAIT_MS),
+            [] { return !gShot.frames.empty(); });
+    if (gShot.frames.empty()) {
+        gShot.armed = false;  /* late frames are dropped from now on */
+        return false;
+    }
+    *f = std::move(gShot.frames.front());
+    gShot.frames.pop_front();
+    return true;
+}
+
+/*
+ * Brief: worker of one multi-frame capture: HDR fuses the -2/0/+2 EV bracket,
+ *        night averages the same-exposure burst as frames arrive; then encode a
+ *        JPEG and send it to the app as the compressed image.
+ * Params: none (uses gShot).
  * Returns: nothing.
  */
-static void hdr_worker()
+static void shot_worker()
 {
-    int count, quality, rotation;
+    ShotMode mode;
+    int expected, quality, rotation;
     {
-        std::unique_lock<std::mutex> lock(gHdr.lock);
-        gHdr.cond.wait_for(lock, std::chrono::milliseconds(HDR_FRAME_WAIT_MS),
-                [] { return gHdr.received >= HDR_FRAMES; });
-        gHdr.armed = false;  /* late frames are dropped from now on */
-        count = gHdr.received;
-        quality = gHdr.quality;
-        rotation = gHdr.rotation;
+        std::lock_guard<std::mutex> lock(gShot.lock);
+        mode = gShot.mode;
+        expected = gShot.expected;
+        quality = gShot.quality;
+        rotation = gShot.rotation;
     }
-    auto t0 = std::chrono::steady_clock::now();
-
-    int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
-    int ref = count == HDR_FRAMES ? HDR_REF_FRAME : 0;
-    hdr::align(gHdr.bracket, count, ref, dx, dy);
-    auto t1 = std::chrono::steady_clock::now();
-    hdr::Frame fused;
-    hdr::fuse(gHdr.bracket, count, dx, dy, &fused);
-    for (int i = 0; i < HDR_FRAMES; i++)
-        gHdr.bracket[i] = hdr::Frame();  /* free the bracket (~19 MB per 13 MP frame) */
-    auto t2 = std::chrono::steady_clock::now();
-    std::vector<uint8_t> jpeg;
-    bool ok = hdr::encodeJpeg(fused, quality, rotation, &jpeg);
-    auto t3 = std::chrono::steady_clock::now();
-
     auto ms = [](auto a, auto b) {
         return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
     };
-    ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), align %lld ms, fuse %lld ms, "
-          "jpeg %lld ms, %zu bytes", count, fused.width, fused.height, dx[0], dy[0],
-          count > 2 ? dx[2] : 0, count > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2), ms(t2, t3),
-          jpeg.size());
+    auto t0 = std::chrono::steady_clock::now();
+    hdr::Frame result;
+    int used = 0;
+
+    if (mode == SHOT_HDR) {
+        hdr::Frame bracket[HDR_FRAMES];
+        while (used < HDR_FRAMES && shot_next_frame(&bracket[used]))
+            used++;
+        auto t1 = std::chrono::steady_clock::now();
+        int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
+        hdr::align(bracket, used, used == HDR_FRAMES ? HDR_REF_FRAME : 0, dx, dy);
+        auto t2 = std::chrono::steady_clock::now();
+        hdr::fuse(bracket, used, dx, dy, &result);
+        ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), capture %lld ms, align %lld ms, "
+              "fuse %lld ms", used, result.width, result.height, dx[0], dy[0],
+              used > 2 ? dx[2] : 0, used > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2),
+              ms(t2, std::chrono::steady_clock::now()));
+    } else {
+        hdr::NightMerger merger;
+        hdr::Frame f;
+        char shifts[64] = "";
+        while (used < expected && shot_next_frame(&f)) {
+            if (used == 0) {
+                merger.start(std::move(f));
+            } else {
+                int dx, dy;
+                merger.add(f, &dx, &dy);
+                size_t n = strlen(shifts);
+                snprintf(shifts + n, sizeof(shifts) - n, " (%d,%d)", dx, dy);
+            }
+            f = hdr::Frame();
+            used++;
+        }
+        if (used > 0)
+            merger.finish(&result);
+        ALOGI("Night: %d frames %dx%d, shifts%s, merged in %lld ms", used, result.width,
+              result.height, shifts, ms(t0, std::chrono::steady_clock::now()));
+    }
+    {
+        /* this capture is done: any frame still to come is dropped */
+        std::lock_guard<std::mutex> lock(gShot.lock);
+        gShot.armed = false;
+        gShot.frames.clear();
+    }
+
+    auto t3 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> jpeg;
+    bool ok = used > 0 && hdr::encodeJpeg(result, quality, rotation, &jpeg);
+    result = hdr::Frame();
+    ALOGI("%s: jpeg %lld ms, %zu bytes, total %lld ms", mode == SHOT_HDR ? "HDR" : "Night",
+          ms(t3, std::chrono::steady_clock::now()), jpeg.size(),
+          ms(t0, std::chrono::steady_clock::now()));
     if (!ok || jpeg.empty()) {
-        ALOGE("HDR: JPEG encoding failed");
+        ALOGE("multi-frame capture: no frames or JPEG encoding failed");
         gUserNotifyCb(CAMERA_MSG_ERROR, CAMERA_ERROR_UNKNOWN, 0, gUserCameraDevice);
         return;
     }
 
     camera_memory_t *mem = gUserGetMemory(-1, jpeg.size(), 1, gUserCameraDevice);
     if (!mem || !mem->data) {
-        ALOGE("HDR: no memory for the JPEG");
+        ALOGE("multi-frame capture: no memory for the JPEG");
         if (mem)
             mem->release(mem);
         return;
@@ -522,14 +606,15 @@ static void hdr_worker()
 }
 
 /*
- * Brief: prepare an HDR capture before takePicture: the frames that follow
- *        are kept for fusion instead of going to the app.
- * Params: id - camera id (its last parameters give size, quality, rotation).
+ * Brief: prepare a multi-frame capture before takePicture: the frames that
+ *        follow are kept for merging instead of going to the app.
+ * Params: id - camera id (its last parameters give size, quality, rotation);
+ *         mode - SHOT_HDR or SHOT_NIGHT.
  * Returns: nothing.
  */
-static void hdr_arm(int id)
+static void shot_arm(int id, ShotMode mode)
 {
-    hdr_join_worker();
+    shot_join_worker();
     CameraParameters params;
     if (fixed_set_params && fixed_set_params[id])
         params.unflatten(android::String8(fixed_set_params[id]));
@@ -538,51 +623,59 @@ static void hdr_arm(int id)
     int quality = params.getInt(CameraParameters::KEY_JPEG_QUALITY);
     int rotation = params.getInt(CameraParameters::KEY_ROTATION);
 
-    std::lock_guard<std::mutex> lock(gHdr.lock);
-    gHdr.armed = true;
-    gHdr.owed = HDR_FRAMES;
-    gHdr.received = 0;
-    gHdr.width = width;
-    gHdr.height = height;
-    gHdr.quality = quality > 0 ? quality : 95;
-    gHdr.rotation = rotation > 0 ? rotation : 0;
-    ALOGI("HDR: capture armed, %dx%d, quality %d, rotation %d", width, height,
-          gHdr.quality, gHdr.rotation);
+    std::lock_guard<std::mutex> lock(gShot.lock);
+    gShot.mode = mode;
+    gShot.expected = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
+    gShot.armed = true;
+    gShot.owed = gShot.expected;
+    gShot.received = 0;
+    gShot.frames.clear();
+    gShot.width = width;
+    gShot.height = height;
+    gShot.quality = quality > 0 ? quality : 95;
+    gShot.rotation = rotation > 0 ? rotation : 0;
+    ALOGI("%s: capture armed, %d frames, %dx%d, quality %d, rotation %d",
+          mode == SHOT_HDR ? "HDR" : "Night", gShot.expected, width, height,
+          gShot.quality, gShot.rotation);
 }
 
 /*
- * Brief: cancel an armed HDR capture whose takePicture failed.
+ * Brief: cancel an armed capture (takePicture failed, or the camera is closing).
  * Params: none.
  * Returns: nothing.
  */
-static void hdr_disarm()
+static void shot_disarm()
 {
-    std::lock_guard<std::mutex> lock(gHdr.lock);
-    gHdr.armed = false;
-    gHdr.owed = 0;
+    std::lock_guard<std::mutex> lock(gShot.lock);
+    gShot.armed = false;
+    gShot.owed = 0;
+    gShot.frames.clear();
+    gShot.cond.notify_all();
 }
 
 /*
- * Brief: compressed-image callback hook: keep the frames of an HDR capture.
- * Params: data - the HAL buffer (an uncompressed frame in HDR mode).
- * Returns: true if the frame belonged to an HDR capture (do not forward it).
+ * Brief: compressed-image callback hook: keep the frames of a multi-frame capture.
+ * Params: data - the HAL buffer (an uncompressed frame in HDR/low-light mode).
+ * Returns: true if the frame belonged to such a capture (do not forward it).
  */
-static bool hdr_take_frame(const camera_memory_t *data)
+static bool shot_take_frame(const camera_memory_t *data)
 {
-    std::lock_guard<std::mutex> lock(gHdr.lock);
-    if (gHdr.owed <= 0)
+    std::lock_guard<std::mutex> lock(gShot.lock);
+    if (gShot.owed <= 0)
         return false;
-    gHdr.owed--;
-    if (!gHdr.armed || gHdr.received >= HDR_FRAMES || !data || !data->data)
+    gShot.owed--;
+    if (!gShot.armed || gShot.received >= gShot.expected || !data || !data->data)
         return true;
-    if (!hdr::copyNv16((const uint8_t *)data->data, data->size, gHdr.width, gHdr.height,
-                       &gHdr.bracket[gHdr.received])) {
-        ALOGE("HDR: frame of %zu bytes does not fit %dx%d", data->size, gHdr.width, gHdr.height);
+    hdr::Frame f;
+    if (!hdr::copyNv16((const uint8_t *)data->data, data->size, gShot.width, gShot.height, &f)) {
+        ALOGE("multi-frame capture: frame of %zu bytes does not fit %dx%d", data->size,
+              gShot.width, gShot.height);
         return true;
     }
-    if (++gHdr.received == 1)
-        gHdr.worker = std::thread(hdr_worker);
-    gHdr.cond.notify_all();
+    gShot.frames.push_back(std::move(f));
+    if (++gShot.received == 1)
+        gShot.worker = std::thread(shot_worker);
+    gShot.cond.notify_all();
     return true;
 }
 
@@ -607,8 +700,8 @@ void camera_notify_cb(int32_t msg_type, int32_t ext1, int32_t ext2, void __attri
 
 void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
         camera_frame_metadata_t *metadata, void __attribute__((unused)) *user) {
-    /* HDR bracket frames go to the fusion, not to the app. */
-    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && hdr_take_frame(data))
+    /* HDR / night burst frames go to the merge, not to the app. */
+    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && shot_take_frame(data))
         return;
     gUserDataCb(msg_type, data, index, metadata, gUserCameraDevice);
 }
@@ -802,12 +895,12 @@ int camera_take_picture(struct camera_device * device)
         return -EINVAL;
 
     int id = CAMERA_ID(device);
-    bool hdr = id < 2 && gHdrShot[id];
-    if (hdr)
-        hdr_arm(id);
+    ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
+    if (mode != SHOT_NORMAL)
+        shot_arm(id, mode);
     int ret = VENDOR_CALL(device, take_picture);
-    if (hdr && ret)
-        hdr_disarm();
+    if (mode != SHOT_NORMAL && ret)
+        shot_disarm();
     return ret;
 }
 
@@ -883,9 +976,9 @@ void camera_release(struct camera_device * device)
     if(!device)
         return;
 
-    /* An HDR capture still being fused must finish before the app goes away. */
-    hdr_disarm();
-    hdr_join_worker();
+    /* A capture still being merged must finish before the app goes away. */
+    shot_disarm();
+    shot_join_worker();
     VENDOR_CALL(device, release);
 }
 
@@ -913,8 +1006,8 @@ static int camera_device_close(hw_device_t* device)
         goto done;
     }
 
-    hdr_disarm();
-    hdr_join_worker();
+    shot_disarm();
+    shot_join_worker();
 
     for (int i = 0; i < camera_get_number_of_cameras(); i++) {
         if (fixed_set_params[i])
@@ -1013,9 +1106,9 @@ static int camera_device_open(const hw_module_t* module, const char* name,
                 CAMERA_CMD_SET_SAMSUNG_CAMERA, 1, 0);
         ALOGI("%s: CAMERA_CMD_SET_SAMSUNG_CAMERA: %d", __FUNCTION__, rv);
         rv = 0;
-        /* A freshly opened HAL starts with the HDR shot mode off. */
+        /* A freshly opened HAL starts with the HDR / low-light shot modes off. */
         if (cameraid < 2)
-            gHdrShot[cameraid] = false;
+            gShotMode[cameraid] = SHOT_NORMAL;
 
         camera_ops = (camera_device_ops_t*)malloc(sizeof(*camera_ops));
         if(!camera_ops)

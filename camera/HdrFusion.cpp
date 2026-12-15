@@ -44,6 +44,15 @@ const int MAX_SHIFT = 128;
  * (Gaussian sigma of the edge-aware smoothing and upsampling).
  */
 const double RANGE_SIGMA = 20.0;
+/*
+ * Night merge ghost rejection: a 2x2 block of a frame is left out when its mean
+ * luma differs from the reference by more than GHOST_BASE + luma / GHOST_SLOPE.
+ */
+const int GHOST_BASE = 14;
+const int GHOST_SLOPE = 24;
+/* Chroma smoothing of night shots: radius (chroma pixels) and luma range sigma. */
+const int CHROMA_RADIUS = 3;
+const double CHROMA_SIGMA = 12.0;
 
 /*
  * Brief: round up to a multiple of a power of two.
@@ -214,70 +223,212 @@ bool copyNv16(const uint8_t *data, size_t size, int width, int height, Frame *ou
     return true;
 }
 
+void Aligner::setReference(const Frame &ref) {
+    /* Pyramid of the reference: level 0 is half resolution. */
+    std::vector<Gray> pyr(1);
+    halfLuma(ref, &pyr[0]);
+    while (pyr.back().w >= 64 && pyr.back().h >= 64) {
+        Gray next;
+        halve(pyr.back(), &next);
+        pyr.push_back(std::move(next));
+    }
+    mLevels = (int)pyr.size();
+    mW.assign(mLevels, 0);
+    mH.assign(mLevels, 0);
+    mTb.assign(mLevels, {});
+    mEb.assign(mLevels, {});
+    for (int l = 0; l < mLevels; l++) {
+        mW[l] = pyr[l].w;
+        mH[l] = pyr[l].h;
+        bitmaps(pyr[l], &mTb[l], &mEb[l]);
+    }
+    /* A flat reference (dark, featureless) gives no reliable match. */
+    mFlat = trustedShare(mEb[0]) < 0.02;
+}
+
+void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
+    *dx = *dy = 0;
+    if (mFlat || mLevels == 0)
+        return;
+    std::vector<Gray> pyr(1);
+    halfLuma(f, &pyr[0]);
+    for (int l = 1; l < mLevels; l++) {
+        Gray next;
+        halve(pyr[l - 1], &next);
+        pyr.push_back(std::move(next));
+    }
+    int sx = 0, sy = 0;
+    for (int l = mLevels - 1; l >= 0; l--) {
+        std::vector<uint8_t> tt, te;
+        bitmaps(pyr[l], &tt, &te);
+        sx *= 2;
+        sy *= 2;
+        if (l == mLevels - 1)
+            sx = sy = 0;
+        /* The centre goes first and wins ties: no evidence, no move. */
+        const int ystep = l == 0 ? 2 : 1;
+        int bx = sx, by = sy;
+        uint64_t best = mismatch(mW[l], mH[l], mTb[l], mEb[l], tt, te, sx, sy, ystep);
+        for (int oy = -1; oy <= 1; oy++) {
+            for (int ox = -1; ox <= 1; ox++) {
+                if (!ox && !oy)
+                    continue;
+                uint64_t e = mismatch(mW[l], mH[l], mTb[l], mEb[l], tt, te, sx + ox, sy + oy,
+                                      ystep);
+                if (e < best) {
+                    best = e;
+                    bx = sx + ox;
+                    by = sy + oy;
+                }
+            }
+        }
+        sx = bx;
+        sy = by;
+    }
+    /* Level 0 is half resolution: full-resolution shifts are even. */
+    *dx = clampi(sx * 2, -MAX_SHIFT, MAX_SHIFT);
+    *dy = clampi(sy * 2, -MAX_SHIFT, MAX_SHIFT);
+}
+
 void align(const Frame *frames, int count, int ref, int *dx, int *dy) {
     for (int i = 0; i < count; i++)
         dx[i] = dy[i] = 0;
     if (count < 2 || ref < 0 || ref >= count)
         return;
-
-    /* Pyramid of the reference: level 0 is half resolution. */
-    std::vector<Gray> refPyr(1);
-    halfLuma(frames[ref], &refPyr[0]);
-    while (refPyr.back().w >= 64 && refPyr.back().h >= 64) {
-        Gray next;
-        halve(refPyr.back(), &next);
-        refPyr.push_back(std::move(next));
-    }
-    int levels = (int)refPyr.size();
-    std::vector<std::vector<uint8_t>> rt(levels), re(levels);
-    for (int l = 0; l < levels; l++)
-        bitmaps(refPyr[l], &rt[l], &re[l]);
-    /* A flat reference (dark, featureless) gives no reliable match: keep 0. */
-    if (trustedShare(re[0]) < 0.02)
-        return;
-
+    Aligner aligner;
+    aligner.setReference(frames[ref]);
     for (int i = 0; i < count; i++) {
-        if (i == ref)
-            continue;
-        std::vector<Gray> pyr(1);
-        halfLuma(frames[i], &pyr[0]);
-        for (int l = 1; l < levels; l++) {
-            Gray next;
-            halve(pyr[l - 1], &next);
-            pyr.push_back(std::move(next));
-        }
-        int sx = 0, sy = 0;
-        for (int l = levels - 1; l >= 0; l--) {
-            std::vector<uint8_t> tt, te;
-            bitmaps(pyr[l], &tt, &te);
-            sx *= 2;
-            sy *= 2;
-            if (l == levels - 1)
-                sx = sy = 0;
-            /* The centre goes first and wins ties: no evidence, no move. */
-            const int ystep = l == 0 ? 2 : 1;
-            int bx = sx, by = sy;
-            uint64_t best = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te, sx, sy, ystep);
-            for (int oy = -1; oy <= 1; oy++) {
-                for (int ox = -1; ox <= 1; ox++) {
-                    if (!ox && !oy)
-                        continue;
-                    uint64_t e = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te,
-                                          sx + ox, sy + oy, ystep);
-                    if (e < best) {
-                        best = e;
-                        bx = sx + ox;
-                        by = sy + oy;
-                    }
-                }
-            }
-            sx = bx;
-            sy = by;
-        }
-        /* Level 0 is half resolution: full-resolution shifts are even. */
-        dx[i] = clampi(sx * 2, -MAX_SHIFT, MAX_SHIFT);
-        dy[i] = clampi(sy * 2, -MAX_SHIFT, MAX_SHIFT);
+        if (i != ref)
+            aligner.shiftOf(frames[i], &dx[i], &dy[i]);
     }
+}
+
+void NightMerger::start(Frame &&ref) {
+    mRef = std::move(ref);
+    mAligner.setReference(mRef);
+    mFrames = 1;
+    mSumY.assign(mRef.y.begin(), mRef.y.end());
+    mSumU.assign(mRef.u.begin(), mRef.u.end());
+    mSumV.assign(mRef.v.begin(), mRef.v.end());
+    mCount.assign((size_t)(mRef.width / 2) * (mRef.height / 2), 1);
+}
+
+void NightMerger::add(const Frame &f, int *dx, int *dy) {
+    *dx = *dy = 0;
+    if (mFrames == 0 || f.width != mRef.width || f.height != mRef.height)
+        return;
+    mAligner.shiftOf(f, dx, dy);
+    const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
+    for (int cy = 0; cy < ch; cy++) {
+        const uint8_t *r0 = &mRef.y[(size_t)(2 * cy) * w];
+        const uint8_t *r1 = r0 + w;
+        const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + *dy, 0, h - 1) * w];
+        const uint8_t *f1 = &f.y[(size_t)clampi(2 * cy + 1 + *dy, 0, h - 1) * w];
+        const uint8_t *fu = &f.u[(size_t)clampi(cy + *dy / 2, 0, ch - 1) * cw];
+        const uint8_t *fv = &f.v[(size_t)clampi(cy + *dy / 2, 0, ch - 1) * cw];
+        uint16_t *s0 = &mSumY[(size_t)(2 * cy) * w];
+        uint16_t *s1 = s0 + w;
+        for (int cx = 0; cx < cw; cx++) {
+            int x0 = 2 * cx;
+            int xa = clampi(x0 + *dx, 0, w - 1), xb = clampi(x0 + 1 + *dx, 0, w - 1);
+            int gr = r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1];
+            int gf = f0[xa] + f0[xb] + f1[xa] + f1[xb];
+            /*
+             * Ghost rejection: skip this block of the frame when it differs from the
+             * reference by more than noise would explain (the threshold grows with
+             * brightness, like shot noise). Moving things stay as in the first frame.
+             */
+            int thr = 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE);
+            if (abs(gf - gr) > thr)
+                continue;
+            s0[x0] += f0[xa];
+            s0[x0 + 1] += f0[xb];
+            s1[x0] += f1[xa];
+            s1[x0 + 1] += f1[xb];
+            int cxs = clampi(cx + *dx / 2, 0, cw - 1);
+            size_t c = (size_t)cy * cw + cx;
+            mSumU[c] += fu[cxs];
+            mSumV[c] += fv[cxs];
+            mCount[c]++;
+        }
+    }
+    mFrames++;
+}
+
+int NightMerger::finish(Frame *out) {
+    const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
+    const int used = mFrames;
+    out->width = w;
+    out->height = h;
+    out->y.resize((size_t)w * h);
+    out->u.resize((size_t)cw * ch);
+    out->v.resize((size_t)cw * ch);
+
+    /* Average: multiply by 65536 / count instead of dividing. */
+    uint32_t recip[256];
+    recip[0] = 65536;
+    for (int c = 1; c < 256; c++)
+        recip[c] = (65536 + c / 2) / c;
+    for (int cy = 0; cy < ch; cy++) {
+        for (int cx = 0; cx < cw; cx++) {
+            size_t c = (size_t)cy * cw + cx;
+            uint32_t r = recip[mCount[c]];
+            size_t p = (size_t)(2 * cy) * w + 2 * cx;
+            out->y[p] = (uint8_t)((mSumY[p] * r + 32768) >> 16);
+            out->y[p + 1] = (uint8_t)((mSumY[p + 1] * r + 32768) >> 16);
+            out->y[p + w] = (uint8_t)((mSumY[p + w] * r + 32768) >> 16);
+            out->y[p + w + 1] = (uint8_t)((mSumY[p + w + 1] * r + 32768) >> 16);
+            out->u[c] = (uint8_t)((mSumU[c] * r + 32768) >> 16);
+            out->v[c] = (uint8_t)((mSumV[c] * r + 32768) >> 16);
+        }
+    }
+    mSumY = std::vector<uint16_t>();
+    mSumU = std::vector<uint16_t>();
+    mSumV = std::vector<uint16_t>();
+    mCount = std::vector<uint8_t>();
+    mRef = Frame();
+    mFrames = 0;
+
+    /*
+     * Chroma noise (the red/green blotches of dark areas): cross-bilateral
+     * smoothing of U and V at chroma resolution, guided by the luma of each
+     * 2x2 block, so colour doesn't bleed across edges. Separable, 32-bit.
+     */
+    std::vector<uint8_t> guide((size_t)cw * ch);
+    for (int cy = 0; cy < ch; cy++)
+        for (int cx = 0; cx < cw; cx++) {
+            size_t p = (size_t)(2 * cy) * w + 2 * cx;
+            guide[(size_t)cy * cw + cx] =
+                    (out->y[p] + out->y[p + 1] + out->y[p + w] + out->y[p + w + 1] + 2) >> 2;
+        }
+    int range[256];
+    for (int d = 0; d < 256; d++)
+        range[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * CHROMA_SIGMA * CHROMA_SIGMA)) + 0.5);
+    std::vector<uint8_t> tu((size_t)cw * ch), tv((size_t)cw * ch);
+    for (int pass = 0; pass < 2; pass++) {
+        const uint8_t *su = pass ? tu.data() : out->u.data();
+        const uint8_t *sv = pass ? tv.data() : out->v.data();
+        uint8_t *du = pass ? out->u.data() : tu.data();
+        uint8_t *dv = pass ? out->v.data() : tv.data();
+        for (int y = 0; y < ch; y++) {
+            for (int x = 0; x < cw; x++) {
+                size_t j = (size_t)y * cw + x;
+                int g0 = guide[j];
+                int32_t norm = 0, au = 0, av = 0;
+                for (int k = -CHROMA_RADIUS; k <= CHROMA_RADIUS; k++) {
+                    size_t jj = pass ? (size_t)clampi(y + k, 0, ch - 1) * cw + x
+                                     : (size_t)y * cw + clampi(x + k, 0, cw - 1);
+                    int32_t wk = range[abs(g0 - guide[jj])];
+                    norm += wk;
+                    au += wk * su[jj];
+                    av += wk * sv[jj];
+                }
+                du[j] = (uint8_t)((au + norm / 2) / norm);
+                dv[j] = (uint8_t)((av + norm / 2) / norm);
+            }
+        }
+    }
+    return used;
 }
 
 void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {
