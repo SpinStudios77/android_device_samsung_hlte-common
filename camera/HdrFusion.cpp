@@ -1,0 +1,534 @@
+/*
+ * Copyright (C) 2026 The LineageOS Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "HdrFusion.h"
+
+#include <math.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <algorithm>
+
+extern "C" {
+#include <jpeglib.h>
+}
+
+namespace hdr {
+
+namespace {
+
+/* Weight maps are computed on blocks of LOW x LOW pixels, then blurred. */
+const int LOW = 8;
+/* Fixed-point scale of the normalised weights (they sum to WSCALE). */
+const int WSHIFT = 12;
+const int WSCALE = 1 << WSHIFT;
+/* Largest alignment shift searched, in full-resolution pixels (each way). */
+const int MAX_SHIFT = 128;
+
+/*
+ * Brief: round up to a multiple of a power of two.
+ * Params: v - value; a - alignment (power of two).
+ * Returns: the aligned value.
+ */
+inline int alignUp(int v, int a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+/*
+ * Brief: clamp an int into [lo, hi].
+ * Params: v - value; lo/hi - bounds.
+ * Returns: the clamped value.
+ */
+inline int clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* A grayscale image used by the alignment pyramid. */
+struct Gray {
+    int w = 0;
+    int h = 0;
+    std::vector<uint8_t> p;
+};
+
+/*
+ * Brief: halve a grayscale image (2x2 box average).
+ * Params: src - input (any size >= 2x2); dst - receives the half-size image.
+ * Returns: nothing.
+ */
+void halve(const Gray &src, Gray *dst) {
+    dst->w = src.w / 2;
+    dst->h = src.h / 2;
+    dst->p.resize((size_t)dst->w * dst->h);
+    for (int y = 0; y < dst->h; y++) {
+        const uint8_t *r0 = &src.p[(size_t)(2 * y) * src.w];
+        const uint8_t *r1 = r0 + src.w;
+        uint8_t *d = &dst->p[(size_t)y * dst->w];
+        for (int x = 0; x < dst->w; x++)
+            d[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2;
+    }
+}
+
+/*
+ * Brief: median threshold bitmap of an image: pixel above the median, and
+ *        pixel far enough from the median to be trusted.
+ * Params: g - image; tb - receives 1 where above the median; eb - receives 1
+ *         where |pixel - median| > 4.
+ * Returns: nothing.
+ */
+void bitmaps(const Gray &g, std::vector<uint8_t> *tb, std::vector<uint8_t> *eb) {
+    size_t n = (size_t)g.w * g.h;
+    uint32_t hist[256] = {0};
+    for (size_t i = 0; i < n; i++)
+        hist[g.p[i]]++;
+    size_t acc = 0;
+    int median = 0;
+    for (; median < 255; median++) {
+        acc += hist[median];
+        if (acc * 2 >= n)
+            break;
+    }
+    tb->resize(n);
+    eb->resize(n);
+    for (size_t i = 0; i < n; i++) {
+        int v = g.p[i];
+        (*tb)[i] = v > median;
+        (*eb)[i] = abs(v - median) > 4;
+    }
+}
+
+/*
+ * Brief: count mismatching trusted bits between two bitmaps for one shift.
+ * Params: w/h - bitmap size; t1/e1 - reference bitmaps; t2/e2 - test bitmaps;
+ *         sx/sy - the test bitmap is read at (x + sx, y + sy).
+ * Returns: the mismatch count over the overlapping area, scaled to the full
+ *          area so that different shifts compare fairly.
+ */
+uint64_t mismatch(int w, int h, const std::vector<uint8_t> &t1, const std::vector<uint8_t> &e1,
+                  const std::vector<uint8_t> &t2, const std::vector<uint8_t> &e2, int sx, int sy) {
+    int x0 = std::max(0, -sx), x1 = std::min(w, w - sx);
+    int y0 = std::max(0, -sy), y1 = std::min(h, h - sy);
+    if (x1 <= x0 || y1 <= y0)
+        return UINT64_MAX;
+    uint64_t err = 0;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *a = &t1[(size_t)y * w], *ae = &e1[(size_t)y * w];
+        const uint8_t *b = &t2[(size_t)(y + sy) * w + sx], *be = &e2[(size_t)(y + sy) * w + sx];
+        for (int x = x0; x < x1; x++)
+            err += (a[x] ^ b[x]) & ae[x] & be[x];
+    }
+    uint64_t area = (uint64_t)(x1 - x0) * (y1 - y0);
+    return err * ((uint64_t)w * h) / area;
+}
+
+/*
+ * Brief: half-resolution luma of a frame, the base of the alignment pyramid.
+ * Params: f - frame; g - receives the image.
+ * Returns: nothing.
+ */
+void halfLuma(const Frame &f, Gray *g) {
+    g->w = f.width / 2;
+    g->h = f.height / 2;
+    g->p.resize((size_t)g->w * g->h);
+    for (int y = 0; y < g->h; y++) {
+        const uint8_t *r0 = &f.y[(size_t)(2 * y) * f.width];
+        const uint8_t *r1 = r0 + f.width;
+        uint8_t *d = &g->p[(size_t)y * g->w];
+        for (int x = 0; x < g->w; x++)
+            d[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2;
+    }
+}
+
+/*
+ * Brief: share of pixels trusted by an exclusion bitmap.
+ * Params: eb - exclusion bitmap (1 = trusted).
+ * Returns: the trusted fraction, 0..1.
+ */
+double trustedShare(const std::vector<uint8_t> &eb) {
+    size_t n = 0;
+    for (uint8_t v : eb)
+        n += v;
+    return eb.empty() ? 0 : (double)n / eb.size();
+}
+
+}  // namespace
+
+bool copyNv16(const uint8_t *data, size_t size, int width, int height, Frame *out) {
+    if (!data || width < 16 || height < 16 || (width & 1) || (height & 1))
+        return false;
+    /* The HAL pads the stride and the plane height; find the layout that fits. */
+    const int strides[] = { alignUp(width, 32), alignUp(width, 16), width };
+    const int scans[] = { alignUp(height, 32), alignUp(height, 16), height };
+    int stride = 0, scan = 0;
+    for (int s : strides) {
+        for (int h : scans) {
+            size_t need = (size_t)s * h * 2;
+            if (!stride && need <= size && size - need < (size_t)s * 16) {
+                stride = s;
+                scan = h;
+            }
+        }
+    }
+    if (!stride)
+        return false;
+
+    out->width = width;
+    out->height = height;
+    out->y.resize((size_t)width * height);
+    out->u.resize((size_t)(width / 2) * (height / 2));
+    out->v.resize((size_t)(width / 2) * (height / 2));
+    for (int y = 0; y < height; y++)
+        memcpy(&out->y[(size_t)y * width], data + (size_t)y * stride, width);
+    const uint8_t *uv = data + (size_t)stride * scan;
+    for (int y = 0; y < height / 2; y++) {
+        const uint8_t *r0 = uv + (size_t)(2 * y) * stride;
+        const uint8_t *r1 = r0 + stride;
+        uint8_t *u = &out->u[(size_t)y * (width / 2)];
+        uint8_t *v = &out->v[(size_t)y * (width / 2)];
+        for (int x = 0; x < width / 2; x++) {
+            u[x] = (r0[2 * x] + r1[2 * x] + 1) >> 1;
+            v[x] = (r0[2 * x + 1] + r1[2 * x + 1] + 1) >> 1;
+        }
+    }
+    return true;
+}
+
+void align(const Frame *frames, int count, int ref, int *dx, int *dy) {
+    for (int i = 0; i < count; i++)
+        dx[i] = dy[i] = 0;
+    if (count < 2 || ref < 0 || ref >= count)
+        return;
+
+    /* Pyramid of the reference: level 0 is half resolution. */
+    std::vector<Gray> refPyr(1);
+    halfLuma(frames[ref], &refPyr[0]);
+    while (refPyr.back().w >= 64 && refPyr.back().h >= 64) {
+        Gray next;
+        halve(refPyr.back(), &next);
+        refPyr.push_back(std::move(next));
+    }
+    int levels = (int)refPyr.size();
+    std::vector<std::vector<uint8_t>> rt(levels), re(levels);
+    for (int l = 0; l < levels; l++)
+        bitmaps(refPyr[l], &rt[l], &re[l]);
+    /* A flat reference (dark, featureless) gives no reliable match: keep 0. */
+    if (trustedShare(re[0]) < 0.02)
+        return;
+
+    for (int i = 0; i < count; i++) {
+        if (i == ref)
+            continue;
+        std::vector<Gray> pyr(1);
+        halfLuma(frames[i], &pyr[0]);
+        for (int l = 1; l < levels; l++) {
+            Gray next;
+            halve(pyr[l - 1], &next);
+            pyr.push_back(std::move(next));
+        }
+        int sx = 0, sy = 0;
+        for (int l = levels - 1; l >= 0; l--) {
+            std::vector<uint8_t> tt, te;
+            bitmaps(pyr[l], &tt, &te);
+            sx *= 2;
+            sy *= 2;
+            if (l == levels - 1)
+                sx = sy = 0;
+            /* The centre goes first and wins ties: no evidence, no move. */
+            int bx = sx, by = sy;
+            uint64_t best = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te, sx, sy);
+            for (int oy = -1; oy <= 1; oy++) {
+                for (int ox = -1; ox <= 1; ox++) {
+                    if (!ox && !oy)
+                        continue;
+                    uint64_t e = mismatch(refPyr[l].w, refPyr[l].h, rt[l], re[l], tt, te,
+                                          sx + ox, sy + oy);
+                    if (e < best) {
+                        best = e;
+                        bx = sx + ox;
+                        by = sy + oy;
+                    }
+                }
+            }
+            sx = bx;
+            sy = by;
+        }
+        /* Level 0 is half resolution: full-resolution shifts are even. */
+        dx[i] = clampi(sx * 2, -MAX_SHIFT, MAX_SHIFT);
+        dy[i] = clampi(sy * 2, -MAX_SHIFT, MAX_SHIFT);
+    }
+}
+
+void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {
+    const int w = frames[0].width, h = frames[0].height;
+    const int cw = w / 2, ch = h / 2;
+    out->width = w;
+    out->height = h;
+    out->y.assign((size_t)w * h, 0);
+    out->u.assign((size_t)cw * ch, 0);
+    out->v.assign((size_t)cw * ch, 0);
+    if (count != 3) {
+        /* Not a full bracket: keep the first frame as it is. */
+        *out = frames[0];
+        return;
+    }
+
+    /*
+     * Reference-guided weights, from the 0 EV frame's luma (index 1): the
+     * reference everywhere, the -2 EV frame where the reference nears clipping,
+     * the +2 EV frame where it nears black. Midtones stay as the normal shot;
+     * highlights get their detail back and shadows are lifted.
+     */
+    auto smooth = [](double e0, double e1, double x) {
+        double t = (x - e0) / (e1 - e0);
+        t = t < 0 ? 0 : (t > 1 ? 1 : t);
+        return t * t * (3 - 2 * t);
+    };
+    int wRef[256], wUnder[256], wOver[256];
+    for (int v = 0; v < 256; v++) {
+        double l = v / 255.0;
+        wRef[v] = 1024;
+        wUnder[v] = (int)(2048 * smooth(0.70, 0.98, l));
+        wOver[v] = (int)(1536 * smooth(0.30, 0.02, l));
+    }
+
+    /* Low-resolution weight maps from the reference luma (block averages). */
+    const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
+    std::vector<std::vector<int32_t>> wmap(count, std::vector<int32_t>((size_t)lw * lh));
+    const uint8_t *Y = frames[1].y.data();
+    for (int by = 0; by < lh; by++) {
+        for (int bx = 0; bx < lw; bx++) {
+            int sum = 0;
+            for (int k = 0; k < 4; k++) {
+                int px = std::min(bx * LOW + (k & 1) * (LOW / 2) + LOW / 4, w - 1);
+                int py = std::min(by * LOW + (k >> 1) * (LOW / 2) + LOW / 4, h - 1);
+                sum += Y[(size_t)py * w + px];
+            }
+            int l = sum / 4;
+            size_t j = (size_t)by * lw + bx;
+            wmap[0][j] = wUnder[l];
+            wmap[1][j] = wRef[l];
+            wmap[2][j] = wOver[l];
+        }
+    }
+
+    /*
+     * Blur the maps (two box passes each way) so the blend has no visible seams.
+     * Narrow: a wide blur lets the -2 EV frame darken a rim around highlights.
+     */
+    const int r = std::max(1, lw / 160);
+    std::vector<int32_t> tmp((size_t)lw * lh);
+    for (int i = 0; i < count; i++) {
+        std::vector<int32_t> &m = wmap[i];
+        for (int pass = 0; pass < 2; pass++) {
+            for (int y = 0; y < lh; y++) {
+                const int32_t *s = &m[(size_t)y * lw];
+                int32_t *d = &tmp[(size_t)y * lw];
+                for (int x = 0; x < lw; x++) {
+                    int64_t acc = 0;
+                    for (int k = -r; k <= r; k++)
+                        acc += s[clampi(x + k, 0, lw - 1)];
+                    d[x] = (int32_t)(acc / (2 * r + 1));
+                }
+            }
+            for (int y = 0; y < lh; y++) {
+                for (int x = 0; x < lw; x++) {
+                    int64_t acc = 0;
+                    for (int k = -r; k <= r; k++)
+                        acc += tmp[(size_t)clampi(y + k, 0, lh - 1) * lw + x];
+                    m[(size_t)y * lw + x] = (int32_t)(acc / (2 * r + 1));
+                }
+            }
+        }
+    }
+
+    /* Normalise: the weights of one block sum to WSCALE. */
+    for (size_t j = 0; j < (size_t)lw * lh; j++) {
+        int64_t sum = 0;
+        for (int i = 0; i < count; i++)
+            sum += wmap[i][j];
+        if (sum <= 0)
+            sum = 1;
+        int64_t used = 0;
+        for (int i = 1; i < count; i++) {
+            wmap[i][j] = (int32_t)(wmap[i][j] * (int64_t)WSCALE / sum);
+            used += wmap[i][j];
+        }
+        wmap[0][j] = (int32_t)(WSCALE - used);
+    }
+
+    /*
+     * Blend. For each output row, interpolate the weight maps vertically into
+     * one row per frame, then horizontally per pixel (bilinear).
+     */
+    std::vector<std::vector<int32_t>> wrow(count, std::vector<int32_t>(lw));
+    std::vector<int32_t> pw(count);
+    auto weightRow = [&](int fy) {  /* fy: row position in LOW units * 256 */
+        int y0 = clampi(fy >> 8, 0, lh - 1), y1 = std::min(y0 + 1, lh - 1);
+        int t = fy & 255;
+        for (int i = 0; i < count; i++)
+            for (int x = 0; x < lw; x++)
+                wrow[i][x] = (wmap[i][(size_t)y0 * lw + x] * (256 - t) +
+                              wmap[i][(size_t)y1 * lw + x] * t) >> 8;
+    };
+    auto pixelWeights = [&](int fx) {  /* fx: column position in LOW units * 256 */
+        int x0 = clampi(fx >> 8, 0, lw - 1), x1 = std::min(x0 + 1, lw - 1);
+        int t = fx & 255;
+        for (int i = 0; i < count; i++)
+            pw[i] = (wrow[i][x0] * (256 - t) + wrow[i][x1] * t) >> 8;
+    };
+
+    for (int y = 0; y < h; y++) {
+        weightRow(std::max(0, ((2 * y + 1) * 256 / LOW - 256) / 2));
+        uint8_t *o = &out->y[(size_t)y * w];
+        const uint8_t *rows[3];
+        for (int i = 0; i < count; i++)
+            rows[i] = &frames[i].y[(size_t)clampi(y + dy[i], 0, h - 1) * w];
+        for (int x = 0; x < w; x++) {
+            if ((x & (LOW / 2 - 1)) == 0)
+                pixelWeights(std::max(0, ((2 * x + 1) * 256 / LOW - 256) / 2));
+            int acc = 0;
+            for (int i = 0; i < count; i++)
+                acc += pw[i] * rows[i][clampi(x + dx[i], 0, w - 1)];
+            o[x] = (uint8_t)clampi((acc + WSCALE / 2) >> WSHIFT, 0, 255);
+        }
+    }
+
+    for (int y = 0; y < ch; y++) {
+        weightRow(std::max(0, ((4 * y + 2) * 256 / LOW - 256) / 2));
+        uint8_t *ou = &out->u[(size_t)y * cw];
+        uint8_t *ov = &out->v[(size_t)y * cw];
+        const uint8_t *ru[3], *rv[3];
+        for (int i = 0; i < count; i++) {
+            size_t row = (size_t)clampi(y + dy[i] / 2, 0, ch - 1) * cw;
+            ru[i] = &frames[i].u[row];
+            rv[i] = &frames[i].v[row];
+        }
+        for (int x = 0; x < cw; x++) {
+            if ((x & (LOW / 4 - 1)) == 0)
+                pixelWeights(std::max(0, ((4 * x + 2) * 256 / LOW - 256) / 2));
+            int au = 0, av = 0;
+            for (int i = 0; i < count; i++) {
+                int sx = clampi(x + dx[i] / 2, 0, cw - 1);
+                au += pw[i] * ru[i][sx];
+                av += pw[i] * rv[i][sx];
+            }
+            ou[x] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
+            ov[x] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
+        }
+    }
+}
+
+namespace {
+
+/* libjpeg error manager that returns to the caller instead of exiting. */
+struct JpegError {
+    jpeg_error_mgr pub;
+    jmp_buf jump;
+};
+
+/*
+ * Brief: libjpeg error_exit replacement: jump back to encodeJpeg().
+ * Params: cinfo - the failing compressor.
+ * Returns: never.
+ */
+void jpegErrorExit(j_common_ptr cinfo) {
+    JpegError *err = (JpegError *)cinfo->err;
+    longjmp(err->jump, 1);
+}
+
+/*
+ * Brief: EXIF orientation value for a clockwise display rotation.
+ * Params: rotation - 0, 90, 180 or 270.
+ * Returns: the TIFF orientation (1, 6, 3 or 8).
+ */
+int exifOrientation(int rotation) {
+    switch (((rotation % 360) + 360) % 360) {
+        case 90: return 6;
+        case 180: return 3;
+        case 270: return 8;
+        default: return 1;
+    }
+}
+
+}  // namespace
+
+bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg) {
+    jpeg_compress_struct cinfo;
+    JpegError jerr;
+    unsigned char *buf = nullptr;
+    unsigned long len = 0;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    if (setjmp(jerr.jump)) {
+        jpeg_destroy_compress(&cinfo);
+        free(buf);
+        return false;
+    }
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo, &buf, &len);
+    cinfo.image_width = img.width;
+    cinfo.image_height = img.height;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_YCbCr;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_colorspace(&cinfo, JCS_YCbCr);
+    jpeg_set_quality(&cinfo, clampi(quality, 1, 100), TRUE);
+    cinfo.raw_data_in = TRUE;  /* planes are given already subsampled */
+    cinfo.dct_method = JDCT_ISLOW;
+    cinfo.write_JFIF_header = FALSE;
+    cinfo.comp_info[0].h_samp_factor = 2;
+    cinfo.comp_info[0].v_samp_factor = 2;
+    cinfo.comp_info[1].h_samp_factor = 1;
+    cinfo.comp_info[1].v_samp_factor = 1;
+    cinfo.comp_info[2].h_samp_factor = 1;
+    cinfo.comp_info[2].v_samp_factor = 1;
+    jpeg_start_compress(&cinfo, TRUE);
+
+    /* APP1 EXIF with only the orientation (TIFF little endian, one IFD entry). */
+    const uint8_t orient = (uint8_t)exifOrientation(rotation);
+    const uint8_t exif[] = {
+        'E', 'x', 'i', 'f', 0, 0,
+        'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,  /* header, IFD0 at 8 */
+        0x01, 0x00,                                    /* one entry */
+        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orient, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,                        /* no next IFD */
+    };
+    jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif, sizeof(exif));
+
+    const int cw = img.width / 2;
+    JSAMPROW yrows[16], urows[8], vrows[8];
+    JSAMPARRAY planes[3] = { yrows, urows, vrows };
+    while (cinfo.next_scanline < cinfo.image_height) {
+        int y0 = cinfo.next_scanline;
+        for (int k = 0; k < 16; k++)
+            yrows[k] = (JSAMPROW)&img.y[(size_t)std::min(y0 + k, img.height - 1) * img.width];
+        for (int k = 0; k < 8; k++) {
+            size_t row = (size_t)std::min(y0 / 2 + k, img.height / 2 - 1) * cw;
+            urows[k] = (JSAMPROW)&img.u[row];
+            vrows[k] = (JSAMPROW)&img.v[row];
+        }
+        jpeg_write_raw_data(&cinfo, planes, 16);
+    }
+    jpeg_finish_compress(&cinfo);
+    jpeg->assign(buf, buf + len);
+    jpeg_destroy_compress(&cinfo);
+    free(buf);
+    return true;
+}
+
+}  // namespace hdr

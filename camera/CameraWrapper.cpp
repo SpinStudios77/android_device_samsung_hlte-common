@@ -31,6 +31,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -42,6 +43,8 @@
 #include <hardware/hardware.h>
 #include <hardware/camera.h>
 #include <CameraParameters.h>
+
+#include "HdrFusion.h"
 
 using android::hardware::camera::common::helper::CameraParameters;
 
@@ -78,6 +81,53 @@ static struct hw_module_methods_t camera_module_methods = {
 };
 
 #define KEY_VIDEO_FRAME_FORMAT "video-frame-format"
+
+/*
+ * Samsung vendor command of the stock HAL (QCamera2HardwareInterface::sendCommand,
+ * 0x5e4). It marks the client as Samsung's own camera app: QCameraParameters::
+ * setSamsungApp(true). Without it the HAL rejects every scene mode but "auto"
+ * ("support only auto scene mode in 3rd party app"), which hides its HDR mode
+ * (AE-bracketed frames merged inside the HAL).
+ */
+#define CAMERA_CMD_SET_SAMSUNG_CAMERA 1508
+
+/*
+ * Samsung HDR ("Rich tone") shot mode (sendCommand 0x3f6, arg1 1 = start,
+ * 0 = reset). With it set, the next setParameters makes the HAL capture an
+ * AE bracket (-2, 0, +2 EV). The HAL has no "hdr" scene mode of its own, so
+ * the wrapper offers one on the back camera and turns it into this command.
+ */
+#define CAMERA_CMD_SET_HDR_SHOT 1014
+#define BACK_CAMERA_ID 0
+static const char SCENE_MODE_HDR[] = "hdr";
+static bool gHdrShot[2] = { false, false };
+
+/*
+ * One HDR still capture. In HDR shot mode the HAL answers takePicture with
+ * HDR_FRAMES uncompressed frames (picture format yuv422sp) on the
+ * compressed-image callback. The wrapper keeps them, and a worker thread
+ * fuses them (HdrFusion.cpp) and sends the app one JPEG instead.
+ */
+#define HDR_FRAMES 3
+/* Reference (0 EV) frame of the -2, 0, +2 EV bracket. */
+#define HDR_REF_FRAME 1
+/* After the first frame, how long to wait for the rest before fusing what came. */
+#define HDR_FRAME_WAIT_MS 4000
+
+struct HdrCapture {
+    std::mutex lock;
+    std::condition_variable cond;
+    bool armed = false;      /* a capture is collecting frames */
+    int owed = 0;            /* HAL frames of this capture not seen yet (swallowed) */
+    int received = 0;        /* frames kept so far */
+    int width = 0;           /* picture size */
+    int height = 0;
+    int quality = 95;        /* jpeg-quality */
+    int rotation = 0;        /* rotation (EXIF orientation) */
+    hdr::Frame bracket[HDR_FRAMES];
+    std::thread worker;
+};
+static HdrCapture gHdr;
 
 /*
  * Module API 2.4 (the devices stay HALv1) so that the provider offers
@@ -319,6 +369,22 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
         params.set(KEY_SUPPORTED_VIDEO_HIGH_FRAME_RATE_MODES, tmp);
     }
 
+    /* Offer the HDR shot mode as the standard "hdr" scene mode (back camera). */
+    if (id == BACK_CAMERA_ID) {
+        const char *scenes = params.get(CameraParameters::KEY_SUPPORTED_SCENE_MODES);
+        if (scenes && !strstr(scenes, SCENE_MODE_HDR)) {
+            android::String8 withHdr(scenes);
+            withHdr.append(",");
+            withHdr.append(SCENE_MODE_HDR);
+            params.set(CameraParameters::KEY_SUPPORTED_SCENE_MODES, withHdr.c_str());
+        }
+        if (gHdrShot[id]) {
+            params.set(CameraParameters::KEY_SCENE_MODE, SCENE_MODE_HDR);
+            /* The HAL switches to yuv422sp for the bracket; the app still gets a JPEG. */
+            params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
+        }
+    }
+
     android::String8 strParams = params.flatten();
     char *ret = strdup(strParams.c_str());
 
@@ -350,6 +416,22 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         params.set(KEY_ZSL, ZSL_ON);
     }
 
+    /*
+     * The "hdr" scene mode is the wrapper's: the HAL gets "auto" plus the HDR
+     * shot command, sent before these parameters so that the HAL's AE bracket
+     * setup (done while applying them) sees it. Photos only.
+     */
+    const char *scene = params.get(CameraParameters::KEY_SCENE_MODE);
+    bool hdrScene = scene && !strcmp(scene, SCENE_MODE_HDR);
+    if (hdrScene)
+        params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
+    bool wantHdr = hdrScene && !isVideo && id == BACK_CAMERA_ID;
+    if (id < 2 && wantHdr != gHdrShot[id]) {
+        int rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, wantHdr ? 1 : 0, 0);
+        ALOGI("%s: HDR shot mode %s: %d", __FUNCTION__, wantHdr ? "on" : "off", rc);
+        gHdrShot[id] = wantHdr;
+    }
+
     android::String8 strParams = params.flatten();
 
     if (fixed_set_params[id])
@@ -363,6 +445,145 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
 #endif
 
     return ret;
+}
+
+/*******************************************************************
+ * HDR still capture (see HdrCapture)
+ *******************************************************************/
+
+/*
+ * Brief: wait for a running HDR worker to finish (it may still deliver a JPEG).
+ * Params: none.
+ * Returns: nothing.
+ */
+static void hdr_join_worker()
+{
+    if (gHdr.worker.joinable() && gHdr.worker.get_id() != std::this_thread::get_id())
+        gHdr.worker.join();
+}
+
+/*
+ * Brief: worker of one HDR capture: wait for the bracket (or HDR_FRAME_WAIT_MS),
+ *        align and fuse the frames, encode a JPEG and send it to the app as the
+ *        compressed image.
+ * Params: none (uses gHdr).
+ * Returns: nothing.
+ */
+static void hdr_worker()
+{
+    int count, quality, rotation;
+    {
+        std::unique_lock<std::mutex> lock(gHdr.lock);
+        gHdr.cond.wait_for(lock, std::chrono::milliseconds(HDR_FRAME_WAIT_MS),
+                [] { return gHdr.received >= HDR_FRAMES; });
+        gHdr.armed = false;  /* late frames are dropped from now on */
+        count = gHdr.received;
+        quality = gHdr.quality;
+        rotation = gHdr.rotation;
+    }
+    auto t0 = std::chrono::steady_clock::now();
+
+    int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
+    int ref = count == HDR_FRAMES ? HDR_REF_FRAME : 0;
+    hdr::align(gHdr.bracket, count, ref, dx, dy);
+    auto t1 = std::chrono::steady_clock::now();
+    hdr::Frame fused;
+    hdr::fuse(gHdr.bracket, count, dx, dy, &fused);
+    for (int i = 0; i < HDR_FRAMES; i++)
+        gHdr.bracket[i] = hdr::Frame();  /* free the bracket (~19 MB per 13 MP frame) */
+    auto t2 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> jpeg;
+    bool ok = hdr::encodeJpeg(fused, quality, rotation, &jpeg);
+    auto t3 = std::chrono::steady_clock::now();
+
+    auto ms = [](auto a, auto b) {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), align %lld ms, fuse %lld ms, "
+          "jpeg %lld ms, %zu bytes", count, fused.width, fused.height, dx[0], dy[0],
+          count > 2 ? dx[2] : 0, count > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2), ms(t2, t3),
+          jpeg.size());
+    if (!ok || jpeg.empty()) {
+        ALOGE("HDR: JPEG encoding failed");
+        gUserNotifyCb(CAMERA_MSG_ERROR, CAMERA_ERROR_UNKNOWN, 0, gUserCameraDevice);
+        return;
+    }
+
+    camera_memory_t *mem = gUserGetMemory(-1, jpeg.size(), 1, gUserCameraDevice);
+    if (!mem || !mem->data) {
+        ALOGE("HDR: no memory for the JPEG");
+        if (mem)
+            mem->release(mem);
+        return;
+    }
+    memcpy(mem->data, jpeg.data(), jpeg.size());
+    gUserDataCb(CAMERA_MSG_COMPRESSED_IMAGE, mem, 0, NULL, gUserCameraDevice);
+    mem->release(mem);
+}
+
+/*
+ * Brief: prepare an HDR capture before takePicture: the frames that follow
+ *        are kept for fusion instead of going to the app.
+ * Params: id - camera id (its last parameters give size, quality, rotation).
+ * Returns: nothing.
+ */
+static void hdr_arm(int id)
+{
+    hdr_join_worker();
+    CameraParameters params;
+    if (fixed_set_params && fixed_set_params[id])
+        params.unflatten(android::String8(fixed_set_params[id]));
+    int width = 0, height = 0;
+    params.getPictureSize(&width, &height);
+    int quality = params.getInt(CameraParameters::KEY_JPEG_QUALITY);
+    int rotation = params.getInt(CameraParameters::KEY_ROTATION);
+
+    std::lock_guard<std::mutex> lock(gHdr.lock);
+    gHdr.armed = true;
+    gHdr.owed = HDR_FRAMES;
+    gHdr.received = 0;
+    gHdr.width = width;
+    gHdr.height = height;
+    gHdr.quality = quality > 0 ? quality : 95;
+    gHdr.rotation = rotation > 0 ? rotation : 0;
+    ALOGI("HDR: capture armed, %dx%d, quality %d, rotation %d", width, height,
+          gHdr.quality, gHdr.rotation);
+}
+
+/*
+ * Brief: cancel an armed HDR capture whose takePicture failed.
+ * Params: none.
+ * Returns: nothing.
+ */
+static void hdr_disarm()
+{
+    std::lock_guard<std::mutex> lock(gHdr.lock);
+    gHdr.armed = false;
+    gHdr.owed = 0;
+}
+
+/*
+ * Brief: compressed-image callback hook: keep the frames of an HDR capture.
+ * Params: data - the HAL buffer (an uncompressed frame in HDR mode).
+ * Returns: true if the frame belonged to an HDR capture (do not forward it).
+ */
+static bool hdr_take_frame(const camera_memory_t *data)
+{
+    std::lock_guard<std::mutex> lock(gHdr.lock);
+    if (gHdr.owed <= 0)
+        return false;
+    gHdr.owed--;
+    if (!gHdr.armed || gHdr.received >= HDR_FRAMES || !data || !data->data)
+        return true;
+    if (!hdr::copyNv16((const uint8_t *)data->data, data->size, gHdr.width, gHdr.height,
+                       &gHdr.bracket[gHdr.received])) {
+        ALOGE("HDR: frame of %zu bytes does not fit %dx%d", data->size, gHdr.width, gHdr.height);
+        return true;
+    }
+    if (++gHdr.received == 1)
+        gHdr.worker = std::thread(hdr_worker);
+    gHdr.cond.notify_all();
+    return true;
 }
 
 /*******************************************************************
@@ -386,6 +607,9 @@ void camera_notify_cb(int32_t msg_type, int32_t ext1, int32_t ext2, void __attri
 
 void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
         camera_frame_metadata_t *metadata, void __attribute__((unused)) *user) {
+    /* HDR bracket frames go to the fusion, not to the app. */
+    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && hdr_take_frame(data))
+        return;
     gUserDataCb(msg_type, data, index, metadata, gUserCameraDevice);
 }
 
@@ -577,7 +801,14 @@ int camera_take_picture(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
-    return VENDOR_CALL(device, take_picture);
+    int id = CAMERA_ID(device);
+    bool hdr = id < 2 && gHdrShot[id];
+    if (hdr)
+        hdr_arm(id);
+    int ret = VENDOR_CALL(device, take_picture);
+    if (hdr && ret)
+        hdr_disarm();
+    return ret;
 }
 
 int camera_cancel_picture(struct camera_device * device)
@@ -652,6 +883,9 @@ void camera_release(struct camera_device * device)
     if(!device)
         return;
 
+    /* An HDR capture still being fused must finish before the app goes away. */
+    hdr_disarm();
+    hdr_join_worker();
     VENDOR_CALL(device, release);
 }
 
@@ -678,6 +912,9 @@ static int camera_device_close(hw_device_t* device)
         ret = -EINVAL;
         goto done;
     }
+
+    hdr_disarm();
+    hdr_join_worker();
 
     for (int i = 0; i < camera_get_number_of_cameras(); i++) {
         if (fixed_set_params[i])
@@ -770,6 +1007,15 @@ static int camera_device_open(const hw_module_t* module, const char* name,
         vendor_opened = true;
         ALOGI("%s: got vendor camera device 0x%08X",
                 __FUNCTION__, (uintptr_t)(camera_device->vendor));
+
+        /* Unlock the scene modes (HDR); see CAMERA_CMD_SET_SAMSUNG_CAMERA. */
+        rv = camera_device->vendor->ops->send_command(camera_device->vendor,
+                CAMERA_CMD_SET_SAMSUNG_CAMERA, 1, 0);
+        ALOGI("%s: CAMERA_CMD_SET_SAMSUNG_CAMERA: %d", __FUNCTION__, rv);
+        rv = 0;
+        /* A freshly opened HAL starts with the HDR shot mode off. */
+        if (cameraid < 2)
+            gHdrShot[cameraid] = false;
 
         camera_ops = (camera_device_ops_t*)malloc(sizeof(*camera_ops));
         if(!camera_ops)
