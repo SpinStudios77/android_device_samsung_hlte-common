@@ -23,6 +23,8 @@
 #include <string.h>
 
 #include <algorithm>
+#include <functional>
+#include <thread>
 
 extern "C" {
 #include <jpeglib.h>
@@ -64,6 +66,21 @@ const double CHROMA_SIGMA = 12.0;
  * passes (each one widens the area that is averaged).
  */
 const double NIGHT_LIFT = 1.6;
+/*
+ * Night white balance (see neutralizeCast): share of the measured colour cast
+ * that is removed, the largest shift in chroma levels, and the luma range the
+ * cast is measured on.
+ */
+const double NIGHT_WB = 0.35;
+const double WB_MAX_SHIFT = 12.0;
+const int WB_LUMA_MIN = 24;
+const int WB_LUMA_MAX = 235;
+/* Luma noise reduction (see denoiseLuma): filter radius at each (half and quarter) level. */
+const int LUMA_NR_RADIUS = 3;
+/* Night shots: luma noise reduction strength (in units of the measured noise). */
+const double NIGHT_NR = 1.5;
+/* Threads for the per-row image work (the Note 3 has 4 cores). */
+const int WORK_THREADS = 4;
 const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
 const int NIGHT_BASE_PASSES = 6;
@@ -87,6 +104,27 @@ inline int alignUp(int v, int a) {
  */
 inline int clampi(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/*
+ * Brief: run fn over [0, n) split into contiguous chunks on up to WORK_THREADS
+ *        threads (the calling thread takes the first chunk). The chunks must
+ *        not write to each other's data.
+ * Params: n - number of items (rows); fn - fn(first, last) handles [first, last).
+ * Returns: when every chunk is done.
+ */
+void parallelFor(int n, const std::function<void(int, int)> &fn) {
+    const int t = std::min(WORK_THREADS, std::max(1, n / 64));
+    if (t <= 1) {
+        fn(0, n);
+        return;
+    }
+    std::vector<std::thread> threads;
+    for (int i = 1; i < t; i++)
+        threads.emplace_back(fn, (int)((int64_t)n * i / t), (int)((int64_t)n * (i + 1) / t));
+    fn(0, n / t);
+    for (auto &th : threads)
+        th.join();
 }
 
 /* A grayscale image used by the alignment pyramid. */
@@ -474,48 +512,313 @@ int NightMerger::finish(Frame *out) {
     mRef = Frame();
     mFrames = 0;
 
+    /* Chroma noise (the red/green blotches of dark areas), then the luma blotches. */
+    smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA);
+    denoiseLuma(out, NIGHT_NR);
+    /* A light white balance, then open up the shadows. */
+    neutralizeCast(out, NIGHT_WB, nullptr, nullptr);
+    nightToneMap(out, NIGHT_LIFT);
+    return used;
+}
+
+void smoothChroma(Frame *img, int radius, double sigma) {
     /*
-     * Chroma noise (the red/green blotches of dark areas): cross-bilateral
-     * smoothing of U and V at chroma resolution, guided by the luma of each
-     * 2x2 block, so colour doesn't bleed across edges. Separable, 32-bit.
+     * Cross-bilateral smoothing of U and V at chroma resolution, guided by the
+     * luma of each 2x2 block, so colour doesn't bleed across edges. Separable,
+     * 32-bit (taps <= 256, values <= 255, radius <= 16).
      */
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    radius = clampi(radius, 1, 16);
     std::vector<uint8_t> guide((size_t)cw * ch);
     for (int cy = 0; cy < ch; cy++)
         for (int cx = 0; cx < cw; cx++) {
             size_t p = (size_t)(2 * cy) * w + 2 * cx;
             guide[(size_t)cy * cw + cx] =
-                    (out->y[p] + out->y[p + 1] + out->y[p + w] + out->y[p + w + 1] + 2) >> 2;
+                    (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
         }
     int range[256];
     for (int d = 0; d < 256; d++)
-        range[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * CHROMA_SIGMA * CHROMA_SIGMA)) + 0.5);
+        range[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * sigma * sigma)) + 0.5);
     std::vector<uint8_t> tu((size_t)cw * ch), tv((size_t)cw * ch);
     for (int pass = 0; pass < 2; pass++) {
-        const uint8_t *su = pass ? tu.data() : out->u.data();
-        const uint8_t *sv = pass ? tv.data() : out->v.data();
-        uint8_t *du = pass ? out->u.data() : tu.data();
-        uint8_t *dv = pass ? out->v.data() : tv.data();
-        for (int y = 0; y < ch; y++) {
-            for (int x = 0; x < cw; x++) {
-                size_t j = (size_t)y * cw + x;
-                int g0 = guide[j];
-                int32_t norm = 0, au = 0, av = 0;
-                for (int k = -CHROMA_RADIUS; k <= CHROMA_RADIUS; k++) {
-                    size_t jj = pass ? (size_t)clampi(y + k, 0, ch - 1) * cw + x
-                                     : (size_t)y * cw + clampi(x + k, 0, cw - 1);
-                    int32_t wk = range[abs(g0 - guide[jj])];
-                    norm += wk;
-                    au += wk * su[jj];
-                    av += wk * sv[jj];
+        const uint8_t *su = pass ? tu.data() : img->u.data();
+        const uint8_t *sv = pass ? tv.data() : img->v.data();
+        uint8_t *du = pass ? img->u.data() : tu.data();
+        uint8_t *dv = pass ? img->v.data() : tv.data();
+        parallelFor(ch, [&](int y0, int y1) {
+            for (int y = y0; y < y1; y++) {
+                for (int x = 0; x < cw; x++) {
+                    size_t j = (size_t)y * cw + x;
+                    int g0 = guide[j];
+                    int32_t norm = 0, au = 0, av = 0;
+                    for (int k = -radius; k <= radius; k++) {
+                        size_t jj = pass ? (size_t)clampi(y + k, 0, ch - 1) * cw + x
+                                         : (size_t)y * cw + clampi(x + k, 0, cw - 1);
+                        int32_t wk = range[abs(g0 - guide[jj])];
+                        norm += wk;
+                        au += wk * su[jj];
+                        av += wk * sv[jj];
+                    }
+                    du[j] = (uint8_t)((au + norm / 2) / norm);
+                    dv[j] = (uint8_t)((av + norm / 2) / norm);
                 }
-                du[j] = (uint8_t)((au + norm / 2) / norm);
-                dv[j] = (uint8_t)((av + norm / 2) / norm);
             }
+        });
+    }
+}
+
+void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    /* Grey-world estimate: mean chroma of midtone samples (every other one each way). */
+    int64_t su = 0, sv = 0, sy = 0, n = 0;
+    for (int cy = 0; cy < ch; cy += 2)
+        for (int cx = 0; cx < cw; cx += 2) {
+            size_t p = (size_t)(2 * cy) * w + 2 * cx;
+            int g = (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
+            if (g < WB_LUMA_MIN || g > WB_LUMA_MAX)
+                continue;
+            size_t j = (size_t)cy * cw + cx;
+            su += img->u[j] - 128;
+            sv += img->v[j] - 128;
+            sy += g;
+            n++;
+        }
+    if (castU) *castU = n ? (int)lround((double)su / n) : 0;
+    if (castV) *castV = n ? (int)lround((double)sv / n) : 0;
+    if (n < 1024 || strength <= 0)
+        return;
+    const double mu = (double)su / n, mv = (double)sv / n, my = (double)sy / n;
+    const double du = std::max(-WB_MAX_SHIFT, std::min(WB_MAX_SHIFT, -strength * mu));
+    const double dv = std::max(-WB_MAX_SHIFT, std::min(WB_MAX_SHIFT, -strength * mv));
+
+    /*
+     * Shift per block luma (8.8 fixed point): a cast scales with brightness, so
+     * dark samples move less (no blue blacks), and near-white highlights, which
+     * the sensor already clips to white, fade out.
+     */
+    int32_t shiftU[256], shiftV[256];
+    for (int g = 0; g < 256; g++) {
+        double f = std::min(g / my, 1.5);
+        if (g > 220)
+            f *= (255 - g) / 35.0;
+        shiftU[g] = (int32_t)lround(256.0 * du * f);
+        shiftV[g] = (int32_t)lround(256.0 * dv * f);
+    }
+    auto apply = [](uint8_t c, int32_t s) {  /* c + s/256, rounded half away from zero */
+        int32_t d = s >= 0 ? (s + 128) >> 8 : -((-s + 128) >> 8);
+        return (uint8_t)clampi(c + d, 0, 255);
+    };
+    for (int cy = 0; cy < ch; cy++)
+        for (int cx = 0; cx < cw; cx++) {
+            size_t p = (size_t)(2 * cy) * w + 2 * cx;
+            int g = (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
+            size_t j = (size_t)cy * cw + cx;
+            img->u[j] = apply(img->u[j], shiftU[g]);
+            img->v[j] = apply(img->v[j], shiftV[g]);
+        }
+}
+
+double estimateNoise(const Frame &img) {
+    /*
+     * Robust luma noise level: the median absolute difference between a pixel
+     * and the mean of its 4 neighbours (on a sparse grid of midtone pixels),
+     * scaled to the standard deviation of white noise. Texture only adds a
+     * minority of large differences, which the median ignores.
+     */
+    const int w = img.width, h = img.height;
+    const uint8_t *Y = img.y.data();
+    uint32_t hist[1021] = {0};
+    uint32_t n = 0;
+    for (int y = 2; y < h - 2; y += 3)
+        for (int x = 2; x < w - 2; x += 3) {
+            size_t p = (size_t)y * w + x;
+            if (Y[p] < 16 || Y[p] > 235)
+                continue;
+            int d = abs(4 * Y[p] - Y[p - 1] - Y[p + 1] - Y[p - w] - Y[p + w]);
+            hist[d]++;
+            n++;
+        }
+    if (n == 0)
+        return 0;
+    uint32_t half = n / 2, acc = 0;
+    int med = 0;
+    while (med < 1020 && acc + hist[med] < half)
+        acc += hist[med++];
+    /* |4Y - sum| / 4 has sd sigma * sqrt(1.25) for white noise; MAD -> sd: 1.4826 */
+    return 1.4826 * (med / 4.0) / sqrt(1.25);
+}
+
+namespace {
+
+/*
+ * Brief: noise level of a plane: median absolute difference between a sample
+ *        and the mean of its 4 neighbours (sparse grid), scaled to the standard
+ *        deviation of white noise.
+ * Params: p - samples; w/h - size; lo/hi - only samples in this range count
+ *         (keeps clipped blacks and whites out).
+ * Returns: the noise standard deviation in sample units (0 if no samples).
+ */
+double planeNoise(const uint16_t *p, int w, int h, int lo, int hi) {
+    std::vector<uint32_t> hist(4 * 4096 + 1, 0);
+    uint32_t n = 0;
+    for (int y = 1; y < h - 1; y += 2)
+        for (int x = 1; x < w - 1; x += 2) {
+            size_t j = (size_t)y * w + x;
+            if (p[j] < lo || p[j] > hi)
+                continue;
+            int d = abs(4 * p[j] - p[j - 1] - p[j + 1] - p[j - w] - p[j + w]);
+            hist[std::min(d, 4 * 4096)]++;
+            n++;
+        }
+    if (n == 0)
+        return 0;
+    uint32_t half = n / 2, acc = 0;
+    int med = 0;
+    while (med < 4 * 4096 && acc + hist[med] < half)
+        acc += hist[med++];
+    return 1.4826 * (med / 4.0) / sqrt(1.25);
+}
+
+/*
+ * Brief: halve a plane: each output sample is the sum of a 2x2 block (so the
+ *        values grow 4x and no precision is lost).
+ * Params: src - samples (w x h, even); w/h - size; dst - receives (w/2 x h/2).
+ * Returns: nothing.
+ */
+template <typename T>
+void downsum(const T *src, int w, int h, std::vector<uint16_t> *dst) {
+    const int hw = w / 2, hh = h / 2;
+    dst->resize((size_t)hw * hh);
+    for (int y = 0; y < hh; y++) {
+        const T *r0 = src + (size_t)(2 * y) * w, *r1 = r0 + w;
+        uint16_t *o = dst->data() + (size_t)y * hw;
+        for (int x = 0; x < hw; x++)
+            o[x] = (uint16_t)(r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]);
+    }
+}
+
+/*
+ * Brief: separable bilateral filter of a plane (rows, then columns): samples
+ *        closer in value than about the range average out, edges stay.
+ * Params: p - samples, filtered in place; w/h - size; radius - taps each way
+ *         (<= 4); rangeSigma - range in sample units.
+ * Returns: nothing.
+ */
+void bilateralPlane(uint16_t *p, int w, int h, int radius, double rangeSigma) {
+    const int maxDiff = 4 * 4096;
+    std::vector<int32_t> range(maxDiff + 1);
+    for (int d = 0; d <= maxDiff; d++) {
+        double r = exp(-(double)d * d / (2.0 * rangeSigma * rangeSigma));
+        range[d] = (int32_t)(256.0 * r + 0.5);
+        if (range[d] == 0) {  /* beyond this, every weight is 0 */
+            std::fill(range.begin() + d, range.end(), 0);
+            break;
         }
     }
+    int32_t spatial[9];
+    for (int k = -radius; k <= radius; k++)
+        spatial[k + radius] = (int32_t)(256.0 * exp(-(double)k * k / (2.0 * (radius / 1.5) * (radius / 1.5))) + 0.5);
+    std::vector<uint16_t> tmp((size_t)w * h);
+    for (int pass = 0; pass < 2; pass++) {
+        const uint16_t *src = pass ? tmp.data() : p;
+        uint16_t *dst = pass ? p : tmp.data();
+        parallelFor(h, [&](int y0, int y1) {
+            for (int y = y0; y < y1; y++) {
+                for (int x = 0; x < w; x++) {
+                    size_t j = (size_t)y * w + x;
+                    int c = src[j];
+                    /* 32-bit: weights <= 256, values <= 16380, 9 taps */
+                    int32_t norm = 0, acc = 0;
+                    for (int k = -radius; k <= radius; k++) {
+                        size_t jj = pass ? (size_t)clampi(y + k, 0, h - 1) * w + x
+                                         : (size_t)y * w + clampi(x + k, 0, w - 1);
+                        int32_t wk = (spatial[k + radius] *
+                                      range[std::min(abs(c - src[jj]), maxDiff)]) >> 8;
+                        norm += wk;
+                        acc += wk * src[jj];
+                    }
+                    dst[j] = norm > 0 ? (uint16_t)((acc + norm / 2) / norm) : src[j];
+                }
+            }
+        });
+    }
+}
 
-    nightToneMap(out, NIGHT_LIFT);
-    return used;
+/*
+ * Brief: add a half-resolution correction to a plane, bilinearly upsampled
+ *        (weights 3/4 and 1/4 between half-resolution sample centres).
+ * Params: full - the full-resolution samples (w x h, even), changed in place;
+ *         delta - corrections at half resolution (w/2 x h/2); shift - the
+ *         corrections are in units of 2^shift full-resolution units; maxv -
+ *         largest valid sample value (results are clamped to [0, maxv]).
+ * Returns: nothing.
+ */
+template <typename T>
+void addUpsampled(T *full, int w, int h, const std::vector<int32_t> &delta, int shift, int maxv) {
+    const int hw = w / 2, hh = h / 2;
+    const int total = shift + 4;  /* the 3/1 weights add 16x */
+    const int32_t half = 1 << (total - 1);
+    parallelFor(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            /*
+             * Full row y lies between half rows: even y = 2i at i - 1/4 (row i weighs
+             * 3, row i - 1 weighs 1), odd y = 2i + 1 at i + 1/4 (row i 3, row i + 1 1).
+             */
+            const int iy = std::min(y / 2, hh - 1);
+            const int b = iy;                                                    /* weight 3 */
+            const int a = (y & 1) ? std::min(iy + 1, hh - 1) : std::max(iy - 1, 0);  /* 1 */
+            const int32_t *ra = &delta[(size_t)a * hw], *rb = &delta[(size_t)b * hw];
+            T *o = full + (size_t)y * w;
+            for (int x = 0; x < w; x++) {
+                int i = std::min(x / 2, hw - 1);
+                int i1 = (x & 1) ? std::min(i + 1, hw - 1) : std::max(i - 1, 0);
+                int32_t col3 = ra[i] + 3 * rb[i];      /* weight 3 column */
+                int32_t col1 = ra[i1] + 3 * rb[i1];    /* weight 1 column */
+                int32_t v = 3 * col3 + col1;
+                int32_t d = v >= 0 ? (v + half) >> total : -((-v + half) >> total);
+                o[x] = (T)clampi(o[x] + d, 0, maxv);
+            }
+        }
+    });
+}
+
+}  // namespace
+
+void denoiseLuma(Frame *img, double strength) {
+    /*
+     * Multi-scale luma noise reduction. The noise left after the ISP and the
+     * frame averaging is mostly blotches a few pixels wide, which a filter at
+     * full resolution can't tell from detail. So the luma is halved twice
+     * (2x2 sums, no rounding), each level is smoothed with an edge-preserving
+     * bilateral filter whose range is strength x that level's measured noise,
+     * and only the changes are added back, upsampled: blotches flatten while
+     * fine detail, edges and texture stronger than the noise stay as they were.
+     */
+    if (strength <= 0 || img->width < 16 || img->height < 16)
+        return;
+    /* Rows past the last multiple of 4 (e.g. 2322-line pictures) are left as they are. */
+    const int w = img->width, h = img->height & ~3;
+    const int lw1 = w / 2, h1 = h / 2, lw2 = lw1 / 2, h2 = h1 / 2;
+    std::vector<uint16_t> l1, l2;
+    downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
+    downsum(l1.data(), lw1, h1, &l2);       /* level 2: quarter resolution, values x16 */
+    std::vector<uint16_t> f2 = l2;
+    double s2 = planeNoise(f2.data(), lw2, h2, 16 * 16, 16 * 235);
+    if (s2 > 0)
+        bilateralPlane(f2.data(), lw2, h2, LUMA_NR_RADIUS, strength * s2);
+    /* Push the level-2 changes into level 1, then smooth level 1 itself. */
+    std::vector<int32_t> d2((size_t)lw2 * h2);
+    for (size_t j = 0; j < d2.size(); j++)
+        d2[j] = (int32_t)f2[j] - l2[j];
+    std::vector<uint16_t> f1 = l1;
+    addUpsampled(f1.data(), lw1, h1, d2, 2, 4 * 255);
+    double s1 = planeNoise(f1.data(), lw1, h1, 4 * 16, 4 * 235);
+    if (s1 > 0)
+        bilateralPlane(f1.data(), lw1, h1, LUMA_NR_RADIUS, strength * s1);
+    std::vector<int32_t> d1((size_t)lw1 * h1);
+    for (size_t j = 0; j < d1.size(); j++)
+        d1[j] = (int32_t)f1[j] - l1[j];
+    addUpsampled(img->y.data(), w, h, d1, 2, 255);
 }
 
 void nightToneMap(Frame *img, double lift) {
@@ -591,47 +894,49 @@ void nightToneMap(Frame *img, double lift) {
      * blocks, by bilinear distance and by how close their luma is to these
      * pixels'), so a gain never crosses a strong edge.
      */
-    for (int cy = 0; cy < ch; cy++) {
-        int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
-        int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
-        int ty = fy < 0 ? 0 : (fy & 255);
-        uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
-        uint8_t *y1 = y0 + w;
-        uint8_t *u = &img->u[(size_t)cy * cw];
-        uint8_t *v = &img->v[(size_t)cy * cw];
-        for (int cx = 0; cx < cw; cx++) {
-            int fx = ((2 * cx + 1) * 256) / LOW - 128;
-            int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
-            int tx = fx < 0 ? 0 : (fx & 255);
-            int x0 = 2 * cx;
-            int g = (y0[x0] + y0[x0 + 1] + y1[x0] + y1[x0 + 1] + 2) >> 2;
-            const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
-                                     (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
-            const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
-                                     ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
-            int32_t wk[4], sumw = 0;
-            for (int k = 0; k < 4; k++) {
-                wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
-                sumw += wk[k];
-            }
-            if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
-                sumw = 0;
+    parallelFor(ch, [&](int c0, int c1) {
+        for (int cy = c0; cy < c1; cy++) {
+            int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
+            int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
+            int ty = fy < 0 ? 0 : (fy & 255);
+            uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
+            uint8_t *y1 = y0 + w;
+            uint8_t *u = &img->u[(size_t)cy * cw];
+            uint8_t *v = &img->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx++) {
+                int fx = ((2 * cx + 1) * 256) / LOW - 128;
+                int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
+                int tx = fx < 0 ? 0 : (fx & 255);
+                int x0 = 2 * cx;
+                int g = (y0[x0] + y0[x0 + 1] + y1[x0] + y1[x0 + 1] + 2) >> 2;
+                const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
+                                         (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
+                const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
+                                         ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
+                int32_t wk[4], sumw = 0;
+                for (int k = 0; k < 4; k++) {
+                    wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
+                    sumw += wk[k];
+                }
+                if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
+                    sumw = 0;
+                    for (int k = 0; k < 4; k++)
+                        sumw += (wk[k] = bil[k] << 8);
+                }
+                int32_t a = 0;  /* <= 4 * 65536 * 255 < 2^27 */
                 for (int k = 0; k < 4; k++)
-                    sumw += (wk[k] = bil[k] << 8);
+                    a += wk[k] * base[node[k]];
+                const int b = clampi((a + sumw / 2) / sumw, 0, 255);
+                const int32_t gy = gainLut[b], gc = chromaLut[b];
+                y0[x0] = (uint8_t)std::min((y0[x0] * gy + 128) >> 8, 255);
+                y0[x0 + 1] = (uint8_t)std::min((y0[x0 + 1] * gy + 128) >> 8, 255);
+                y1[x0] = (uint8_t)std::min((y1[x0] * gy + 128) >> 8, 255);
+                y1[x0 + 1] = (uint8_t)std::min((y1[x0 + 1] * gy + 128) >> 8, 255);
+                u[cx] = (uint8_t)clampi(128 + (((u[cx] - 128) * gc) >> 8), 0, 255);
+                v[cx] = (uint8_t)clampi(128 + (((v[cx] - 128) * gc) >> 8), 0, 255);
             }
-            int32_t a = 0;  /* <= 4 * 65536 * 255 < 2^27 */
-            for (int k = 0; k < 4; k++)
-                a += wk[k] * base[node[k]];
-            const int b = clampi((a + sumw / 2) / sumw, 0, 255);
-            const int32_t gy = gainLut[b], gc = chromaLut[b];
-            y0[x0] = (uint8_t)std::min((y0[x0] * gy + 128) >> 8, 255);
-            y0[x0 + 1] = (uint8_t)std::min((y0[x0 + 1] * gy + 128) >> 8, 255);
-            y1[x0] = (uint8_t)std::min((y1[x0] * gy + 128) >> 8, 255);
-            y1[x0 + 1] = (uint8_t)std::min((y1[x0 + 1] * gy + 128) >> 8, 255);
-            u[cx] = (uint8_t)clampi(128 + (((u[cx] - 128) * gc) >> 8), 0, 255);
-            v[cx] = (uint8_t)clampi(128 + (((v[cx] - 128) * gc) >> 8), 0, 255);
         }
-    }
+    });
 }
 
 void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {
@@ -754,72 +1059,74 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
      * bilinear distance and by how close its luma is to these pixels' own
      * reference luma. At an edge, pixels follow the blocks on their own side.
      */
-    for (int cy = 0; cy < ch; cy++) {
-        int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
-        int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
-        int ty = fy < 0 ? 0 : (fy & 255);
-        const uint8_t *yr0[3], *yr1[3], *ru[3], *rv[3];
-        for (int i = 0; i < count; i++) {
-            yr0[i] = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
-            yr1[i] = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
-            size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
-            ru[i] = &frames[i].u[crow];
-            rv[i] = &frames[i].v[crow];
-        }
-        uint8_t *o0 = &out->y[(size_t)(2 * cy) * w];
-        uint8_t *o1 = o0 + w;
-        uint8_t *ou = &out->u[(size_t)cy * cw];
-        uint8_t *ov = &out->v[(size_t)cy * cw];
-        for (int cx = 0; cx < cw; cx++) {
-            int fx = ((2 * cx + 1) * 256) / LOW - 128;
-            int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
-            int tx = fx < 0 ? 0 : (fx & 255);
-            int x0 = 2 * cx;
-            int g = (yr0[1][x0] + yr0[1][x0 + 1] + yr1[1][x0] + yr1[1][x0 + 1] + 2) >> 2;
-            const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
-                                     (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
-            /* bilinear factors 0..256 (16 * 16 bits >> 8), range 0..256: wk <= 65536 */
-            const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
-                                     ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
-            int32_t wk[4], sumw = 0;
-            for (int k = 0; k < 4; k++) {
-                wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
-                sumw += wk[k];
-            }
-            if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
-                sumw = 0;
-                for (int k = 0; k < 4; k++)
-                    sumw += (wk[k] = bil[k] << 8);
-            }
-            /* one reciprocal instead of a division per frame (no fast divide on Krait) */
-            const uint32_t inv = (1u << 30) / (uint32_t)sumw;
-            int pw[3];
+    parallelFor(ch, [&](int c0, int c1) {
+        for (int cy = c0; cy < c1; cy++) {
+            int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
+            int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
+            int ty = fy < 0 ? 0 : (fy & 255);
+            const uint8_t *yr0[3], *yr1[3], *ru[3], *rv[3];
             for (int i = 0; i < count; i++) {
-                int32_t a = 0;  /* <= 4 * 65536 * 4096 = 2^30 */
-                for (int k = 0; k < 4; k++)
-                    a += wk[k] * wmap[i][node[k]];
-                pw[i] = (int)(((uint64_t)(uint32_t)a * inv) >> 30);
+                yr0[i] = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
+                yr1[i] = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
+                size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
+                ru[i] = &frames[i].u[crow];
+                rv[i] = &frames[i].v[crow];
             }
-            for (int px = 0; px < 2; px++) {
-                int acc0 = 0, acc1 = 0;
-                for (int i = 0; i < count; i++) {
-                    int sx = clampi(x0 + px + dx[i], 0, w - 1);
-                    acc0 += pw[i] * yr0[i][sx];
-                    acc1 += pw[i] * yr1[i][sx];
+            uint8_t *o0 = &out->y[(size_t)(2 * cy) * w];
+            uint8_t *o1 = o0 + w;
+            uint8_t *ou = &out->u[(size_t)cy * cw];
+            uint8_t *ov = &out->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx++) {
+                int fx = ((2 * cx + 1) * 256) / LOW - 128;
+                int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
+                int tx = fx < 0 ? 0 : (fx & 255);
+                int x0 = 2 * cx;
+                int g = (yr0[1][x0] + yr0[1][x0 + 1] + yr1[1][x0] + yr1[1][x0 + 1] + 2) >> 2;
+                const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
+                                         (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
+                /* bilinear factors 0..256 (16 * 16 bits >> 8), range 0..256: wk <= 65536 */
+                const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
+                                         ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
+                int32_t wk[4], sumw = 0;
+                for (int k = 0; k < 4; k++) {
+                    wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
+                    sumw += wk[k];
                 }
-                o0[x0 + px] = (uint8_t)clampi((acc0 + WSCALE / 2) >> WSHIFT, 0, 255);
-                o1[x0 + px] = (uint8_t)clampi((acc1 + WSCALE / 2) >> WSHIFT, 0, 255);
+                if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
+                    sumw = 0;
+                    for (int k = 0; k < 4; k++)
+                        sumw += (wk[k] = bil[k] << 8);
+                }
+                /* one reciprocal instead of a division per frame (no fast divide on Krait) */
+                const uint32_t inv = (1u << 30) / (uint32_t)sumw;
+                int pw[3];
+                for (int i = 0; i < count; i++) {
+                    int32_t a = 0;  /* <= 4 * 65536 * 4096 = 2^30 */
+                    for (int k = 0; k < 4; k++)
+                        a += wk[k] * wmap[i][node[k]];
+                    pw[i] = (int)(((uint64_t)(uint32_t)a * inv) >> 30);
+                }
+                for (int px = 0; px < 2; px++) {
+                    int acc0 = 0, acc1 = 0;
+                    for (int i = 0; i < count; i++) {
+                        int sx = clampi(x0 + px + dx[i], 0, w - 1);
+                        acc0 += pw[i] * yr0[i][sx];
+                        acc1 += pw[i] * yr1[i][sx];
+                    }
+                    o0[x0 + px] = (uint8_t)clampi((acc0 + WSCALE / 2) >> WSHIFT, 0, 255);
+                    o1[x0 + px] = (uint8_t)clampi((acc1 + WSCALE / 2) >> WSHIFT, 0, 255);
+                }
+                int au = 0, av = 0;
+                for (int i = 0; i < count; i++) {
+                    int sx = clampi(cx + dx[i] / 2, 0, cw - 1);
+                    au += pw[i] * ru[i][sx];
+                    av += pw[i] * rv[i][sx];
+                }
+                ou[cx] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
+                ov[cx] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
             }
-            int au = 0, av = 0;
-            for (int i = 0; i < count; i++) {
-                int sx = clampi(cx + dx[i] / 2, 0, cw - 1);
-                au += pw[i] * ru[i][sx];
-                av += pw[i] * rv[i][sx];
-            }
-            ou[cx] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
-            ov[cx] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
         }
-    }
+    });
 }
 
 namespace {
@@ -854,9 +1161,15 @@ int exifOrientation(int rotation) {
     }
 }
 
-}  // namespace
-
-bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg) {
+/*
+ * Brief: encode a Frame as a baseline 4:2:0 JPEG; markers() writes the
+ *        segments that go right after SOI (EXIF and the like).
+ * Params: img - the image; quality - 1..100; markers - called once with the
+ *         compressor after jpeg_start_compress; jpeg - receives the file bytes.
+ * Returns: true on success.
+ */
+bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compress_ptr)> &markers,
+                 std::vector<uint8_t> *jpeg) {
     jpeg_compress_struct cinfo;
     JpegError jerr;
     unsigned char *buf = nullptr;
@@ -888,17 +1201,7 @@ bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t
     cinfo.comp_info[2].h_samp_factor = 1;
     cinfo.comp_info[2].v_samp_factor = 1;
     jpeg_start_compress(&cinfo, TRUE);
-
-    /* APP1 EXIF with only the orientation (TIFF little endian, one IFD entry). */
-    const uint8_t orient = (uint8_t)exifOrientation(rotation);
-    const uint8_t exif[] = {
-        'E', 'x', 'i', 'f', 0, 0,
-        'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,  /* header, IFD0 at 8 */
-        0x01, 0x00,                                    /* one entry */
-        0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orient, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,                        /* no next IFD */
-    };
-    jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif, sizeof(exif));
+    markers(&cinfo);
 
     const int cw = img.width / 2;
     JSAMPROW yrows[16], urows[8], vrows[8];
@@ -919,6 +1222,124 @@ bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t
     jpeg_destroy_compress(&cinfo);
     free(buf);
     return true;
+}
+
+}  // namespace
+
+bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg) {
+    return encodeFrame(img, quality, [rotation](j_compress_ptr cinfo) {
+        /* APP1 EXIF with only the orientation (TIFF little endian, one IFD entry). */
+        const uint8_t orient = (uint8_t)exifOrientation(rotation);
+        const uint8_t exif[] = {
+            'E', 'x', 'i', 'f', 0, 0,
+            'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,  /* header, IFD0 at 8 */
+            0x01, 0x00,                                    /* one entry */
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orient, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,                        /* no next IFD */
+        };
+        jpeg_write_marker(cinfo, JPEG_APP0 + 1, exif, sizeof(exif));
+    }, jpeg);
+}
+
+bool recodeJpeg(const Frame &img, int quality, const uint8_t *orig, size_t origSize,
+                std::vector<uint8_t> *jpeg) {
+    return encodeFrame(img, quality, [orig, origSize](j_compress_ptr cinfo) {
+        /*
+         * Copy every APPn and COM segment of the original, in order, up to its
+         * first frame or scan header: EXIF (with the thumbnail), JFIF, Samsung's
+         * own segments. The tables, frame and scans are the new encoder's.
+         */
+        size_t p = 2;  /* after SOI */
+        while (p + 4 <= origSize && orig[p] == 0xFF) {
+            const uint8_t m = orig[p + 1];
+            if (m == 0xFF) {  /* fill byte */
+                p++;
+                continue;
+            }
+            const size_t len = ((size_t)orig[p + 2] << 8) | orig[p + 3];  /* includes itself */
+            if (len < 2 || p + 2 + len > origSize)
+                break;
+            if ((m >= 0xE0 && m <= 0xEF) || m == 0xFE)
+                jpeg_write_marker(cinfo, m, orig + p + 4, (unsigned int)(len - 2));
+            else if (m == 0xDA || (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC))
+                break;  /* SOS or SOFn: the segments that matter are all before */
+            p += 2 + len;
+        }
+    }, jpeg);
+}
+
+bool decodeJpeg(const uint8_t *data, size_t size, Frame *out) {
+    jpeg_decompress_struct dinfo;
+    JpegError jerr;
+    dinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    if (setjmp(jerr.jump)) {
+        jpeg_destroy_decompress(&dinfo);
+        return false;
+    }
+    jpeg_create_decompress(&dinfo);
+    jpeg_mem_src(&dinfo, data, (unsigned long)size);
+    jpeg_read_header(&dinfo, TRUE);
+    const jpeg_component_info *ci = dinfo.comp_info;
+    /* Camera JPEGs: YCbCr, luma 2x horizontally, 1x or 2x vertically (4:2:2 / 4:2:0). */
+    const bool ok = dinfo.num_components == 3 && dinfo.jpeg_color_space == JCS_YCbCr &&
+                    ci[0].h_samp_factor == 2 && (ci[0].v_samp_factor == 1 || ci[0].v_samp_factor == 2) &&
+                    ci[1].h_samp_factor == 1 && ci[1].v_samp_factor == 1 &&
+                    ci[2].h_samp_factor == 1 && ci[2].v_samp_factor == 1 &&
+                    (dinfo.image_width & 1) == 0 && (dinfo.image_height & 1) == 0;
+    if (!ok) {
+        jpeg_destroy_decompress(&dinfo);
+        return false;
+    }
+    dinfo.raw_data_out = TRUE;
+    dinfo.dct_method = JDCT_ISLOW;
+    jpeg_start_decompress(&dinfo);
+    const int w = dinfo.output_width, h = dinfo.output_height, cw = w / 2, ch = h / 2;
+    const int vs = ci[0].v_samp_factor;      /* 2: 4:2:0, 1: 4:2:2 */
+    const int yRows = DCTSIZE * vs;          /* luma rows per jpeg_read_raw_data call */
+    /* Scratch rows as wide as the padded components (whole blocks). */
+    const int yPad = ci[0].width_in_blocks * DCTSIZE, cPad = ci[1].width_in_blocks * DCTSIZE;
+    std::vector<uint8_t> ys((size_t)yPad * yRows), us((size_t)cPad * DCTSIZE), vs8((size_t)cPad * DCTSIZE);
+    JSAMPROW yr[16], ur[8], vr[8];
+    for (int k = 0; k < yRows; k++)
+        yr[k] = &ys[(size_t)k * yPad];
+    for (int k = 0; k < DCTSIZE; k++) {
+        ur[k] = &us[(size_t)k * cPad];
+        vr[k] = &vs8[(size_t)k * cPad];
+    }
+    JSAMPARRAY planes[3] = { yr, ur, vr };
+    out->width = w;
+    out->height = h;
+    out->y.resize((size_t)w * h);
+    out->u.resize((size_t)cw * ch);
+    out->v.resize((size_t)cw * ch);
+    while (dinfo.output_scanline < dinfo.output_height) {
+        const int y0 = dinfo.output_scanline;
+        if (jpeg_read_raw_data(&dinfo, planes, yRows) == 0)
+            break;
+        for (int k = 0; k < yRows && y0 + k < h; k++)
+            memcpy(&out->y[(size_t)(y0 + k) * w], yr[k], w);
+        if (vs == 2) {  /* 4:2:0: chroma rows are already the I420 rows */
+            for (int k = 0; k < DCTSIZE && y0 / 2 + k < ch; k++) {
+                memcpy(&out->u[(size_t)(y0 / 2 + k) * cw], ur[k], cw);
+                memcpy(&out->v[(size_t)(y0 / 2 + k) * cw], vr[k], cw);
+            }
+        } else {        /* 4:2:2: one chroma row per luma row, average the pairs */
+            for (int k = 0; k + 1 < DCTSIZE && (y0 + k) / 2 < ch; k += 2) {
+                uint8_t *ou = &out->u[(size_t)((y0 + k) / 2) * cw];
+                uint8_t *ov = &out->v[(size_t)((y0 + k) / 2) * cw];
+                for (int x = 0; x < cw; x++) {
+                    ou[x] = (uint8_t)((ur[k][x] + ur[k + 1][x] + 1) >> 1);
+                    ov[x] = (uint8_t)((vr[k][x] + vr[k + 1][x] + 1) >> 1);
+                }
+            }
+        }
+    }
+    const bool complete = dinfo.output_scanline >= dinfo.output_height;
+    if (complete)
+        jpeg_finish_decompress(&dinfo);
+    jpeg_destroy_decompress(&dinfo);
+    return complete;
 }
 
 }  // namespace hdr

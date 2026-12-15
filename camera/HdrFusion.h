@@ -133,6 +133,44 @@ class NightMerger {
 void nightToneMap(Frame *img, double lift);
 
 /*
+ * Brief: chroma noise reduction: cross-bilateral smoothing of U and V guided by
+ *        the luma, so colour blotches average out without bleeding across edges.
+ * Params: img - the image, changed in place; radius - chroma samples each way
+ *         (1..16, one chroma sample = 2 pixels); sigma - luma difference at
+ *         which two areas stop sharing colour.
+ * Returns: nothing.
+ */
+void smoothChroma(Frame *img, int radius, double sigma);
+
+/*
+ * Brief: light automatic white balance: measures the colour cast of the
+ *        midtones (grey world) and removes a share of it, scaled by brightness.
+ * Params: img - the image, changed in place; strength - share removed (0..1,
+ *         0 only measures); castU/castV - out (may be null): the measured
+ *         mean U/V offsets from neutral.
+ * Returns: nothing.
+ */
+void neutralizeCast(Frame *img, double strength, int *castU, int *castV);
+
+/*
+ * Brief: estimate the luma noise level of an image (robust to texture).
+ * Params: img - the image.
+ * Returns: the noise standard deviation in luma levels (0 if unknown).
+ */
+double estimateNoise(const Frame &img);
+
+/*
+ * Brief: multi-scale luma noise reduction: the blotchy noise a few pixels wide
+ *        is smoothed at half and quarter resolution (edge-preserving, range set
+ *        from each level's measured noise) and only the changes are added back,
+ *        so fine detail is untouched.
+ * Params: img - the image, changed in place; strength - filter range in units
+ *         of the measured noise (0 turns it off; ~1.5-3 is useful).
+ * Returns: nothing.
+ */
+void denoiseLuma(Frame *img, double strength);
+
+/*
  * Brief: estimate the translation of each frame relative to a reference frame,
  *        with median threshold bitmaps (exposure independent).
  * Params: frames/count - the bracket; ref - index of the reference frame;
@@ -161,5 +199,24 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
  * Returns: true on success.
  */
 bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg);
+
+/*
+ * Brief: encode a Frame as a baseline JPEG (4:2:0) carrying over the original
+ *        file's APPn and COM segments byte for byte (EXIF with its thumbnail,
+ *        maker data), for re-encoding a processed camera JPEG.
+ * Params: img - the image; quality - 1..100; orig/origSize - the original JPEG;
+ *         jpeg - receives the file bytes.
+ * Returns: true on success.
+ */
+bool recodeJpeg(const Frame &img, int quality, const uint8_t *orig, size_t origSize,
+                std::vector<uint8_t> *jpeg);
+
+/*
+ * Brief: decode a camera JPEG (YCbCr 4:2:0 or 4:2:2, even size) into a Frame
+ *        without colour conversion (4:2:2 chroma rows are averaged in pairs).
+ * Params: data/size - the JPEG; out - receives the image.
+ * Returns: false for other layouts or a broken file.
+ */
+bool decodeJpeg(const uint8_t *data, size_t size, Frame *out);
 
 }  // namespace hdr

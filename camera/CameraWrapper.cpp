@@ -38,6 +38,7 @@
 #include <thread>
 
 #include <cutils/log.h>
+#include <cutils/properties.h>
 #include <utils/threads.h>
 #include <utils/String8.h>
 #include <hardware/hardware.h>
@@ -125,6 +126,30 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 #define NIGHT_FRAMES 5
 /* How long to wait for the next frame before merging what came. */
 #define SHOT_FRAME_WAIT_MS 4000
+
+/*
+ * Noise reduction (HdrFusion denoiseLuma + smoothChroma) of regular photos and
+ * HDR shots. Night shots get theirs inside NightMerger::finish. Regular photos
+ * are the HAL's JPEG, decoded and re-encoded with its own EXIF on a worker
+ * thread; persist.vendor.camera.photo_nr=0 turns that off.
+ */
+#define PHOTO_NR_STRENGTH 2.0
+#define PHOTO_CHROMA_RADIUS 8
+#define HDR_NR_STRENGTH 2.0
+#define HDR_CHROMA_RADIUS 6
+#define NR_CHROMA_SIGMA 12.0
+/* Smallest picture that gets it (video snapshots and thumbnails don't). */
+#define PHOTO_NR_MIN_PIXELS (1920 * 1080)
+#define PHOTO_NR_PROP "persist.vendor.camera.photo_nr"
+
+struct PhotoNr {
+    std::mutex lock;
+    bool pending = false;    /* takePicture ran: the next compressed image is a photo */
+    bool busy = false;       /* the worker is processing one (later ones pass untouched) */
+    int quality = 95;        /* jpeg-quality of the pending photo */
+    std::thread worker;
+};
+static PhotoNr gPhotoNr;
 
 struct ShotCapture {
     std::mutex lock;
@@ -548,10 +573,15 @@ static void shot_worker()
         hdr::align(bracket, used, used == HDR_FRAMES ? HDR_REF_FRAME : 0, dx, dy);
         auto t2 = std::chrono::steady_clock::now();
         hdr::fuse(bracket, used, dx, dy, &result);
+        for (int i = 0; i < HDR_FRAMES; i++)
+            bracket[i] = hdr::Frame();  /* free the frames before the noise reduction */
+        auto t3 = std::chrono::steady_clock::now();
+        hdr::denoiseLuma(&result, HDR_NR_STRENGTH);
+        hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA);
         ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), capture %lld ms, align %lld ms, "
-              "fuse %lld ms", used, result.width, result.height, dx[0], dy[0],
-              used > 2 ? dx[2] : 0, used > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2),
-              ms(t2, std::chrono::steady_clock::now()));
+              "fuse %lld ms, denoise %lld ms", used, result.width, result.height, dx[0], dy[0],
+              used > 2 ? dx[2] : 0, used > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2), ms(t2, t3),
+              ms(t3, std::chrono::steady_clock::now()));
     } else {
         hdr::NightMerger merger;
         hdr::Frame f;
@@ -680,6 +710,112 @@ static bool shot_take_frame(const camera_memory_t *data)
 }
 
 /*******************************************************************
+ * Regular photo noise reduction (see PhotoNr)
+ *******************************************************************/
+
+/*
+ * Brief: wait for a running photo worker to finish (it may still deliver a JPEG).
+ * Params: none.
+ * Returns: nothing.
+ */
+static void photo_nr_join()
+{
+    if (gPhotoNr.worker.joinable() && gPhotoNr.worker.get_id() != std::this_thread::get_id())
+        gPhotoNr.worker.join();
+}
+
+/*
+ * Brief: before a regular takePicture: mark the next compressed image as a
+ *        photo to clean up, unless it is a video snapshot or the feature is off.
+ * Params: id - camera id (its last parameters give the JPEG quality).
+ * Returns: nothing.
+ */
+static void photo_nr_arm(int id)
+{
+    CameraParameters params;
+    if (fixed_set_params && fixed_set_params[id])
+        params.unflatten(android::String8(fixed_set_params[id]));
+    const char *hint = params.get(CameraParameters::KEY_RECORDING_HINT);
+    const bool video = hint && !strcmp(hint, "true");
+    const int quality = params.getInt(CameraParameters::KEY_JPEG_QUALITY);
+    std::lock_guard<std::mutex> lock(gPhotoNr.lock);
+    gPhotoNr.pending = !video && property_get_bool(PHOTO_NR_PROP, true);
+    gPhotoNr.quality = quality > 0 ? quality : 95;
+}
+
+/*
+ * Brief: worker for one regular photo: decode the HAL's JPEG, reduce its noise,
+ *        re-encode it with the original EXIF and send it to the app. If any step
+ *        fails, the original JPEG is sent unchanged.
+ * Params: jpeg - the HAL's JPEG (moved in); quality - jpeg-quality to encode with.
+ * Returns: nothing.
+ */
+static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality)
+{
+    using clock = std::chrono::steady_clock;
+    auto ms = [](clock::time_point a, clock::time_point b) {
+        return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+    };
+    auto t0 = clock::now();
+    hdr::Frame img;
+    std::vector<uint8_t> out;
+    bool ok = hdr::decodeJpeg(jpeg.data(), jpeg.size(), &img) &&
+              (int64_t)img.width * img.height >= PHOTO_NR_MIN_PIXELS;
+    auto t1 = clock::now();
+    if (ok) {
+        hdr::denoiseLuma(&img, PHOTO_NR_STRENGTH);
+        hdr::smoothChroma(&img, PHOTO_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+    }
+    auto t2 = clock::now();
+    ok = ok && hdr::recodeJpeg(img, quality, jpeg.data(), jpeg.size(), &out) && !out.empty();
+    auto t3 = clock::now();
+    const int width = img.width, height = img.height;
+    img = hdr::Frame();
+    const std::vector<uint8_t> &send = ok ? out : jpeg;
+    ALOGI("Photo NR: %dx%d, decode %lld ms, denoise %lld ms, encode %lld ms, %zu -> %zu bytes%s",
+          width, height, ms(t0, t1), ms(t1, t2), ms(t2, t3), jpeg.size(), send.size(),
+          ok ? "" : " (original sent)");
+
+    camera_memory_t *mem = gUserGetMemory(-1, send.size(), 1, gUserCameraDevice);
+    if (mem && mem->data) {
+        memcpy(mem->data, send.data(), send.size());
+        gUserDataCb(CAMERA_MSG_COMPRESSED_IMAGE, mem, 0, NULL, gUserCameraDevice);
+    } else {
+        ALOGE("Photo NR: no memory for the JPEG");
+        gUserNotifyCb(CAMERA_MSG_ERROR, CAMERA_ERROR_UNKNOWN, 0, gUserCameraDevice);
+    }
+    if (mem)
+        mem->release(mem);
+    std::lock_guard<std::mutex> lock(gPhotoNr.lock);
+    gPhotoNr.busy = false;
+}
+
+/*
+ * Brief: compressed-image callback hook for regular photos: take the HAL's
+ *        JPEG for the noise reduction worker.
+ * Params: data - the HAL's JPEG buffer.
+ * Returns: true if the worker took it (do not forward it); false to forward
+ *          it as is (not a pending photo, the worker is busy, not a JPEG).
+ */
+static bool photo_nr_take(const camera_memory_t *data)
+{
+    std::lock_guard<std::mutex> lock(gPhotoNr.lock);
+    const bool pending = gPhotoNr.pending;
+    gPhotoNr.pending = false;
+    if (!pending || gPhotoNr.busy || !data || !data->data || data->size < 4)
+        return false;
+    const uint8_t *p = (const uint8_t *)data->data;
+    if (p[0] != 0xFF || p[1] != 0xD8)  /* not a JPEG (SOI) */
+        return false;
+    if (gPhotoNr.worker.joinable())
+        gPhotoNr.worker.join();  /* not busy: the previous one has finished */
+    gPhotoNr.busy = true;
+    gPhotoNr.worker = std::thread(photo_nr_worker, std::vector<uint8_t>(p, p + data->size),
+                                  gPhotoNr.quality);
+    return true;
+}
+
+/*******************************************************************
  * implementation of camera_device_ops functions
  *******************************************************************/
 
@@ -700,8 +836,8 @@ void camera_notify_cb(int32_t msg_type, int32_t ext1, int32_t ext2, void __attri
 
 void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
         camera_frame_metadata_t *metadata, void __attribute__((unused)) *user) {
-    /* HDR / night burst frames go to the merge, not to the app. */
-    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && shot_take_frame(data))
+    /* HDR / night burst frames go to the merge, regular photos to the noise reduction. */
+    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && (shot_take_frame(data) || photo_nr_take(data)))
         return;
     gUserDataCb(msg_type, data, index, metadata, gUserCameraDevice);
 }
@@ -898,9 +1034,15 @@ int camera_take_picture(struct camera_device * device)
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     if (mode != SHOT_NORMAL)
         shot_arm(id, mode);
+    else
+        photo_nr_arm(id);
     int ret = VENDOR_CALL(device, take_picture);
     if (mode != SHOT_NORMAL && ret)
         shot_disarm();
+    if (mode == SHOT_NORMAL && ret) {
+        std::lock_guard<std::mutex> lock(gPhotoNr.lock);
+        gPhotoNr.pending = false;
+    }
     return ret;
 }
 
@@ -976,9 +1118,10 @@ void camera_release(struct camera_device * device)
     if(!device)
         return;
 
-    /* A capture still being merged must finish before the app goes away. */
+    /* A capture still being merged or cleaned up must finish before the app goes away. */
     shot_disarm();
     shot_join_worker();
+    photo_nr_join();
     VENDOR_CALL(device, release);
 }
 
@@ -1008,6 +1151,11 @@ static int camera_device_close(hw_device_t* device)
 
     shot_disarm();
     shot_join_worker();
+    {
+        std::lock_guard<std::mutex> nrLock(gPhotoNr.lock);
+        gPhotoNr.pending = false;
+    }
+    photo_nr_join();
 
     for (int i = 0; i < camera_get_number_of_cameras(); i++) {
         if (fixed_set_params[i])
