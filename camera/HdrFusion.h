@@ -183,7 +183,9 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
 /*
  * Brief: exposure fusion of an aligned bracket, guided by the 0 EV frame: it is
  *        kept in the midtones, the -2 EV frame replaces it smoothly near
- *        clipping and the +2 EV frame near black.
+ *        clipping and the +2 EV frame near black. The frames are blended in
+ *        one brightness scale learned from the bracket itself, highlights are
+ *        rolled off with a smooth curve and the shadows lifted locally.
  * Params: frames/count - the bracket (same size), in the order -2, 0, +2 EV
  *         when count is 3 (any other count copies frames[0]);
  *         dx/dy - offsets from align(); out - receives the fused image.

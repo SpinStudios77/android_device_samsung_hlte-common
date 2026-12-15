@@ -106,7 +106,6 @@ static struct hw_module_methods_t camera_module_methods = {
  * offers it as the standard "night" scene mode.
  */
 #define CAMERA_CMD_SET_LOW_LIGHT_SHOT 1264
-#define BACK_CAMERA_ID 0
 static const char SCENE_MODE_HDR[] = "hdr";
 static const char SCENE_MODE_NIGHT[] = "night";
 
@@ -138,8 +137,8 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 #define HDR_NR_STRENGTH 2.0
 #define HDR_CHROMA_RADIUS 6
 #define NR_CHROMA_SIGMA 12.0
-/* Smallest picture that gets it (video snapshots and thumbnails don't). */
-#define PHOTO_NR_MIN_PIXELS (1920 * 1080)
+/* Smallest picture that gets it (all front camera photo sizes from 1280x720 up). */
+#define PHOTO_NR_MIN_PIXELS (1280 * 720)
 #define PHOTO_NR_PROP "persist.vendor.camera.photo_nr"
 
 struct PhotoNr {
@@ -410,9 +409,10 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
 
     /*
      * Offer the HDR and low-light shot modes as the standard "hdr" and "night"
-     * scene modes (back camera).
+     * scene modes (both cameras; if a camera's HAL answers with a plain JPEG
+     * instead of a burst, shot_take_frame passes it on as a regular photo).
      */
-    if (id == BACK_CAMERA_ID) {
+    if (id < 2) {
         const char *scenes = params.get(CameraParameters::KEY_SUPPORTED_SCENE_MODES);
         android::String8 list(scenes ? scenes : CameraParameters::SCENE_MODE_AUTO);
         for (const char *mode : { SCENE_MODE_HDR, SCENE_MODE_NIGHT }) {
@@ -474,7 +474,7 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         want = SHOT_NIGHT;
     if (want != SHOT_NORMAL)
         params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
-    if (isVideo || id != BACK_CAMERA_ID)
+    if (isVideo || id >= 2)
         want = SHOT_NORMAL;
     if (id < 2 && want != gShotMode[id]) {
         if (gShotMode[id] == SHOT_HDR)
@@ -696,6 +696,22 @@ static bool shot_take_frame(const camera_memory_t *data)
     gShot.owed--;
     if (!gShot.armed || gShot.received >= gShot.expected || !data || !data->data)
         return true;
+    const uint8_t *p = (const uint8_t *)data->data;
+    if (gShot.received == 0 && data->size >= 4 && p[0] == 0xFF && p[1] == 0xD8 &&
+            data->size < (size_t)gShot.width * gShot.height * 2) {
+        /*
+         * A JPEG (SOI, and smaller than one raw frame) instead of the first
+         * burst frame: this camera's HAL took a plain picture. Pass it on as a
+         * regular photo (with its noise reduction) instead of waiting for a burst.
+         */
+        ALOGI("multi-frame capture: the HAL sent a JPEG, passing it on as a regular photo");
+        gShot.armed = false;
+        gShot.owed = 0;
+        std::lock_guard<std::mutex> nrLock(gPhotoNr.lock);
+        gPhotoNr.pending = property_get_bool(PHOTO_NR_PROP, true);
+        gPhotoNr.quality = gShot.quality;
+        return false;
+    }
     hdr::Frame f;
     if (!hdr::copyNv16((const uint8_t *)data->data, data->size, gShot.width, gShot.height, &f)) {
         ALOGE("multi-frame capture: frame of %zu bytes does not fit %dx%d", data->size,

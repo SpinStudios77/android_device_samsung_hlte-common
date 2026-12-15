@@ -71,7 +71,7 @@ const double NIGHT_LIFT = 1.6;
  * that is removed, the largest shift in chroma levels, and the luma range the
  * cast is measured on.
  */
-const double NIGHT_WB = 0.35;
+const double NIGHT_WB = 0.25;
 const double WB_MAX_SHIFT = 12.0;
 const int WB_LUMA_MIN = 24;
 const int WB_LUMA_MAX = 235;
@@ -81,6 +81,17 @@ const int LUMA_NR_RADIUS = 3;
 const double NIGHT_NR = 1.5;
 /* Threads for the per-row image work (the Note 3 has 4 cores). */
 const int WORK_THREADS = 4;
+/*
+ * HDR (see fuse and learnResponse): linear light above which highlights are
+ * rolled off (0.5 = luma ~186), strength of the local shadow lift (gain
+ * 1 + HDR_LIFT * (1 - b)^3, like Night's), and the reference luma range and
+ * sample count used to learn how the other exposures map onto it.
+ */
+const double HDR_KNEE = 0.5;
+const double HDR_LIFT = 0.6;
+const int RESP_REF_MIN = 8;
+const int RESP_REF_MAX = 230;
+const uint32_t RESP_MIN_SAMPLES = 64;
 const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
 const int NIGHT_BASE_PASSES = 6;
@@ -939,6 +950,94 @@ void nightToneMap(Frame *img, double lift) {
     });
 }
 
+namespace {
+
+/*
+ * Brief: learn how one bracket frame's luma maps onto the reference frame's
+ *        brightness scale, "reference-equivalent luma" in x16 fixed point
+ *        (255 x 16 is the reference's white; brighter values are what the
+ *        reference could not show). For every luma level of the frame, the
+ *        median reference luma at the same places is taken, where the
+ *        reference is neither too dark nor near clipping; levels without
+ *        enough samples are interpolated, and beyond the measured range the
+ *        mapping continues in proportion (a gamma-law extension), so it covers
+ *        the reference's clipped highlights (-2 EV frame) and its noise floor
+ *        (+2 EV frame). This follows the ISP's real tone curve, which is not a
+ *        plain gamma, so the frames agree where they overlap.
+ * Params: f - the bracket frame; fdx/fdy - its shift (from align); ref - the
+ *         reference frame; expo - nominal exposure ratio to the reference
+ *         (4 for -2 EV, 1/4 for +2 EV), used only if nothing can be measured;
+ *         map - receives 256 entries, non-decreasing.
+ * Returns: nothing.
+ */
+void learnResponse(const Frame &f, int fdx, int fdy, const Frame &ref, double expo, int32_t *map) {
+    const int w = ref.width, h = ref.height;
+    std::vector<uint32_t> hist(256 * 256, 0);
+    for (int y = 16; y < h - 16; y += 4)
+        for (int x = 16; x < w - 16; x += 4) {
+            const int r = ref.y[(size_t)y * w + x];
+            if (r < RESP_REF_MIN || r > RESP_REF_MAX)
+                continue;
+            const int u = f.y[(size_t)clampi(y + fdy, 0, h - 1) * w + clampi(x + fdx, 0, w - 1)];
+            if (u >= 252)  /* the frame itself is clipped here */
+                continue;
+            hist[(size_t)u * 256 + r]++;
+        }
+    /* Median reference luma per frame luma level, where there are enough samples. */
+    int med[256];
+    bool valid[256];
+    int lo = -1, hi = -1;
+    for (int u = 0; u < 256; u++) {
+        const uint32_t *row = &hist[(size_t)u * 256];
+        uint32_t n = 0;
+        for (int r = 0; r < 256; r++)
+            n += row[r];
+        valid[u] = u > 0 && n >= RESP_MIN_SAMPLES;
+        med[u] = 0;
+        if (!valid[u])
+            continue;
+        uint32_t acc = 0;
+        int r = 0;
+        while (r < 255 && acc + row[r] < n / 2)
+            acc += row[r++];
+        med[u] = r;
+        if (lo < 0)
+            lo = u;
+        hi = u;
+    }
+    if (lo < 0) {  /* nothing to learn from: gamma-law model of the nominal exposure */
+        const double c = pow(expo, 1.0 / 2.2);
+        for (int u = 0; u < 256; u++)
+            map[u] = (int32_t)lround(16.0 * u * c);
+        return;
+    }
+    /* Non-decreasing over the measured levels, gaps interpolated, ends extended. */
+    int prev = lo;
+    for (int u = lo; u <= hi; u++) {
+        if (!valid[u])
+            continue;
+        if (med[u] < med[prev])
+            med[u] = med[prev];
+        for (int k = prev + 1; k < u; k++)  /* interpolate a gap */
+            med[k] = med[prev] + (med[u] - med[prev]) * (k - prev) / (u - prev);
+        prev = u;
+    }
+    for (int u = 0; u < 256; u++) {
+        double e;
+        if (u < lo)
+            e = 16.0 * med[lo] * u / lo;
+        else if (u > hi)
+            e = 16.0 * med[hi] * u / hi;
+        else
+            e = 16.0 * med[u];
+        map[u] = (int32_t)lround(e);
+        if (u > 0 && map[u] < map[u - 1])
+            map[u] = map[u - 1];
+    }
+}
+
+}  // namespace
+
 void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
@@ -955,9 +1054,12 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
 
     /*
      * Reference-guided weights, from the 0 EV frame's luma (index 1): the
-     * reference everywhere, the -2 EV frame where the reference nears clipping,
-     * the +2 EV frame where it nears black. Midtones stay as the normal shot;
-     * highlights get their detail back and shadows are lifted.
+     * reference everywhere, the -2 EV frame where the reference nears clipping
+     * (and the reference fading out where it is clipped), the +2 EV frame where
+     * it nears black. The frames are blended in one brightness scale (see
+     * learnResponse), so the blend can't make a brighter area darker (the
+     * dark ring that raw -2 EV values drew around lamps); then highlights are
+     * compressed with a smooth curve and the shadows lifted locally.
      */
     auto smooth = [](double e0, double e1, double x) {
         double t = (x - e0) / (e1 - e0);
@@ -967,7 +1069,7 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
     int wRef[256], wUnder[256], wOver[256];
     for (int v = 0; v < 256; v++) {
         double l = v / 255.0;
-        wRef[v] = 1024;
+        wRef[v] = (int)(1024 * (1.0 - 0.9 * smooth(0.88, 0.99, l)));
         wUnder[v] = (int)(2048 * smooth(0.70, 0.98, l));
         wOver[v] = (int)(1536 * smooth(0.30, 0.02, l));
     }
@@ -1054,6 +1156,36 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
     }
 
     /*
+     * One brightness scale: each frame's luma as reference-equivalent luma
+     * (x16, see learnResponse); the reference maps to itself.
+     */
+    int32_t eFrame[3][256];
+    learnResponse(frames[0], dx[0], dy[0], frames[1], 4.0, eFrame[0]);
+    for (int v = 0; v < 256; v++)
+        eFrame[1][v] = 16 * v;
+    learnResponse(frames[2], dx[2], dy[2], frames[1], 0.25, eFrame[2]);
+
+    /*
+     * Highlight curve, from reference-equivalent luma to output luma: linear
+     * light up to HDR_KNEE unchanged (so midtones stay exactly as the normal
+     * shot), above it a Reinhard roll-off towards white (slope 1 at the knee):
+     * the reference's white lands near luma 224, twice as bright near 240,
+     * four times near 248, so the -2 EV frame's highlight detail keeps room.
+     */
+    const int32_t emax = std::max(eFrame[0][255], 16 * 255);
+    std::vector<uint8_t> tone((size_t)emax + 1);
+    for (int32_t e = 0; e <= emax; e++) {
+        const double lin = pow(e / (16.0 * 255.0), 2.2);
+        const double x = (lin - HDR_KNEE) / (1.0 - HDR_KNEE);
+        const double t = lin <= HDR_KNEE ? lin : HDR_KNEE + (1.0 - HDR_KNEE) * x / (1.0 + x);
+        tone[e] = (uint8_t)clampi((int)lround(255.0 * pow(t, 1.0 / 2.2)), 0, 255);
+    }
+    /* Chroma is carried as a share of each frame's own luma (Q12 reciprocals). */
+    int32_t recip[256];
+    for (int g = 0; g < 256; g++)
+        recip[g] = 4096 / std::max(g, 8);
+
+    /*
      * Blend, 2x2 pixels (one chroma sample) at a time, with joint bilateral
      * upsampling: the weights of the four nearest blocks, each counted by its
      * bilinear distance and by how close its luma is to these pixels' own
@@ -1106,27 +1238,46 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
                         a += wk[k] * wmap[i][node[k]];
                     pw[i] = (int)(((uint64_t)(uint32_t)a * inv) >> 30);
                 }
+                /* luma: blend in reference-equivalent luma, then the highlight curve */
+                int gsum[3] = {0, 0, 0};  /* each frame's own 2x2 luma, for its chroma */
+                int osum = 0;
                 for (int px = 0; px < 2; px++) {
-                    int acc0 = 0, acc1 = 0;
+                    int32_t e0 = 0, e1 = 0;  /* <= 4096 * emax (~10^4): < 2^26 */
                     for (int i = 0; i < count; i++) {
                         int sx = clampi(x0 + px + dx[i], 0, w - 1);
-                        acc0 += pw[i] * yr0[i][sx];
-                        acc1 += pw[i] * yr1[i][sx];
+                        const int a = yr0[i][sx], b = yr1[i][sx];
+                        gsum[i] += a + b;
+                        e0 += pw[i] * eFrame[i][a];
+                        e1 += pw[i] * eFrame[i][b];
                     }
-                    o0[x0 + px] = (uint8_t)clampi((acc0 + WSCALE / 2) >> WSHIFT, 0, 255);
-                    o1[x0 + px] = (uint8_t)clampi((acc1 + WSCALE / 2) >> WSHIFT, 0, 255);
+                    const uint8_t v0 = tone[std::min((e0 + WSCALE / 2) >> WSHIFT, emax)];
+                    const uint8_t v1 = tone[std::min((e1 + WSCALE / 2) >> WSHIFT, emax)];
+                    o0[x0 + px] = v0;
+                    o1[x0 + px] = v1;
+                    osum += v0 + v1;
                 }
-                int au = 0, av = 0;
+                /*
+                 * chroma: each frame's chroma as a share of its own luma, blended,
+                 * then scaled by the output luma, so colour keeps its saturation
+                 * whichever exposure it comes from (32-bit: 4096 * 127 * 512 per
+                 * frame, 3 frames < 2^31)
+                 */
+                int32_t su = 0, sv = 0;
                 for (int i = 0; i < count; i++) {
                     int sx = clampi(cx + dx[i] / 2, 0, cw - 1);
-                    au += pw[i] * ru[i][sx];
-                    av += pw[i] * rv[i][sx];
+                    const int32_t rg = recip[(gsum[i] + 2) >> 2];
+                    su += pw[i] * (ru[i][sx] - 128) * rg;
+                    sv += pw[i] * (rv[i][sx] - 128) * rg;
                 }
-                ou[cx] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
-                ov[cx] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
+                const int32_t ob = (osum + 2) >> 2;
+                ou[cx] = (uint8_t)clampi(128 + (((su >> 12) * ob) >> 12), 0, 255);
+                ov[cx] = (uint8_t)clampi(128 + (((sv >> 12) * ob) >> 12), 0, 255);
             }
         }
     });
+
+    /* The blend keeps the normal shot's shadows (only cleaner): lift them locally. */
+    nightToneMap(out, HDR_LIFT);
 }
 
 namespace {
