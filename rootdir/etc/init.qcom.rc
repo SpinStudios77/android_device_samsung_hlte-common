@@ -422,7 +422,10 @@ on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor "interactive"
     write /sys/devices/system/cpu/cpu2/cpufreq/scaling_governor "interactive"
     write /sys/devices/system/cpu/cpu3/cpufreq/scaling_governor "interactive"
-    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay 19000
+    # Above 1.5 GHz a busy core climbs every 10 ms sample instead of every 19 ms,
+    # so big tasks reach the top speeds sooner; the first step from hispeed still
+    # waits 19 ms, so short background bursts stay at 1.19 GHz.
+    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "19000 1497600:9900"
     write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 80
     write /sys/devices/system/cpu/cpufreq/interactive/target_loads "70 1500000:80 1800000:85"
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 79000
