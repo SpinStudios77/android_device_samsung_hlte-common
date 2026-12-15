@@ -39,6 +39,11 @@ const int WSHIFT = 12;
 const int WSCALE = 1 << WSHIFT;
 /* Largest alignment shift searched, in full-resolution pixels (each way). */
 const int MAX_SHIFT = 128;
+/*
+ * Luma difference (0..255) at which two areas stop sharing fusion weights
+ * (Gaussian sigma of the edge-aware smoothing and upsampling).
+ */
+const double RANGE_SIGMA = 20.0;
 
 /*
  * Brief: round up to a multiple of a power of two.
@@ -305,58 +310,73 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
         wOver[v] = (int)(1536 * smooth(0.30, 0.02, l));
     }
 
-    /* Low-resolution weight maps from the reference luma (block averages). */
+    /* Low-resolution guide: mean reference luma of each LOW x LOW block (16 samples). */
     const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
-    std::vector<std::vector<int32_t>> wmap(count, std::vector<int32_t>((size_t)lw * lh));
+    const size_t ln = (size_t)lw * lh;
     const uint8_t *Y = frames[1].y.data();
+    std::vector<uint8_t> guide(ln);
     for (int by = 0; by < lh; by++) {
         for (int bx = 0; bx < lw; bx++) {
             int sum = 0;
-            for (int k = 0; k < 4; k++) {
-                int px = std::min(bx * LOW + (k & 1) * (LOW / 2) + LOW / 4, w - 1);
-                int py = std::min(by * LOW + (k >> 1) * (LOW / 2) + LOW / 4, h - 1);
+            for (int k = 0; k < 16; k++) {
+                int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
+                int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
                 sum += Y[(size_t)py * w + px];
             }
-            int l = sum / 4;
-            size_t j = (size_t)by * lw + bx;
-            wmap[0][j] = wUnder[l];
-            wmap[1][j] = wRef[l];
-            wmap[2][j] = wOver[l];
+            guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
         }
     }
 
+    /* Range weight (0..256) of a luma difference: whether two areas belong together. */
+    int rangeLut[256];
+    for (int d = 0; d < 256; d++)
+        rangeLut[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * RANGE_SIGMA * RANGE_SIGMA)) + 0.5);
+
+    /* Raw weights of each block, from its luma. */
+    std::vector<std::vector<int32_t>> wmap(count, std::vector<int32_t>(ln));
+    for (size_t j = 0; j < ln; j++) {
+        wmap[0][j] = wUnder[guide[j]];
+        wmap[1][j] = wRef[guide[j]];
+        wmap[2][j] = wOver[guide[j]];
+    }
+
     /*
-     * Blur the maps (two box passes each way) so the blend has no visible seams.
-     * Narrow: a wide blur lets the -2 EV frame darken a rim around highlights.
+     * Edge-aware smoothing of the weight maps (cross-bilateral, separable, guided by
+     * the block luma): smooth inside areas of similar brightness so the blend has no
+     * seams, but nothing crosses a strong edge. A plain blur let the shadow lift of
+     * dark objects (monitor bezel, lamp shade) glow onto the wall around them.
      */
-    const int r = std::max(1, lw / 160);
-    std::vector<int32_t> tmp((size_t)lw * lh);
-    for (int i = 0; i < count; i++) {
-        std::vector<int32_t> &m = wmap[i];
-        for (int pass = 0; pass < 2; pass++) {
-            for (int y = 0; y < lh; y++) {
-                const int32_t *s = &m[(size_t)y * lw];
-                int32_t *d = &tmp[(size_t)y * lw];
-                for (int x = 0; x < lw; x++) {
-                    int64_t acc = 0;
-                    for (int k = -r; k <= r; k++)
-                        acc += s[clampi(x + k, 0, lw - 1)];
-                    d[x] = (int32_t)(acc / (2 * r + 1));
+    const int r = std::max(2, lw / 100);
+    std::vector<int> spatial(2 * r + 1);
+    for (int k = -r; k <= r; k++)
+        spatial[k + r] = (int)(256.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))) + 0.5);
+    std::vector<std::vector<int32_t>> tmp(count, std::vector<int32_t>(ln));
+    for (int pass = 0; pass < 2; pass++) {
+        /* pass 0: rows, from wmap into tmp; pass 1: columns, from tmp back into wmap */
+        std::vector<std::vector<int32_t>> &src = pass ? tmp : wmap;
+        std::vector<std::vector<int32_t>> &dst = pass ? wmap : tmp;
+        for (int y = 0; y < lh; y++) {
+            for (int x = 0; x < lw; x++) {
+                size_t j = (size_t)y * lw + x;
+                int g0 = guide[j];
+                int64_t norm = 0, acc[3] = {0, 0, 0};
+                for (int k = -r; k <= r; k++) {
+                    int xx = pass ? x : clampi(x + k, 0, lw - 1);
+                    int yy = pass ? clampi(y + k, 0, lh - 1) : y;
+                    size_t jj = (size_t)yy * lw + xx;
+                    int64_t wk = (int64_t)spatial[k + r] * rangeLut[abs(g0 - guide[jj])];
+                    norm += wk;
+                    for (int i = 0; i < count; i++)
+                        acc[i] += wk * src[i][jj];
                 }
-            }
-            for (int y = 0; y < lh; y++) {
-                for (int x = 0; x < lw; x++) {
-                    int64_t acc = 0;
-                    for (int k = -r; k <= r; k++)
-                        acc += tmp[(size_t)clampi(y + k, 0, lh - 1) * lw + x];
-                    m[(size_t)y * lw + x] = (int32_t)(acc / (2 * r + 1));
-                }
+                for (int i = 0; i < count; i++)
+                    dst[i][j] = (int32_t)(acc[i] / norm);  /* norm >= centre tap > 0 */
             }
         }
     }
 
     /* Normalise: the weights of one block sum to WSCALE. */
-    for (size_t j = 0; j < (size_t)lw * lh; j++) {
+    for (size_t j = 0; j < ln; j++) {
         int64_t sum = 0;
         for (int i = 0; i < count; i++)
             sum += wmap[i][j];
@@ -371,63 +391,72 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
     }
 
     /*
-     * Blend. For each output row, interpolate the weight maps vertically into
-     * one row per frame, then horizontally per pixel (bilinear).
+     * Blend, 2x2 pixels (one chroma sample) at a time, with joint bilateral
+     * upsampling: the weights of the four nearest blocks, each counted by its
+     * bilinear distance and by how close its luma is to these pixels' own
+     * reference luma. At an edge, pixels follow the blocks on their own side.
      */
-    std::vector<std::vector<int32_t>> wrow(count, std::vector<int32_t>(lw));
-    std::vector<int32_t> pw(count);
-    auto weightRow = [&](int fy) {  /* fy: row position in LOW units * 256 */
-        int y0 = clampi(fy >> 8, 0, lh - 1), y1 = std::min(y0 + 1, lh - 1);
-        int t = fy & 255;
-        for (int i = 0; i < count; i++)
-            for (int x = 0; x < lw; x++)
-                wrow[i][x] = (wmap[i][(size_t)y0 * lw + x] * (256 - t) +
-                              wmap[i][(size_t)y1 * lw + x] * t) >> 8;
-    };
-    auto pixelWeights = [&](int fx) {  /* fx: column position in LOW units * 256 */
-        int x0 = clampi(fx >> 8, 0, lw - 1), x1 = std::min(x0 + 1, lw - 1);
-        int t = fx & 255;
-        for (int i = 0; i < count; i++)
-            pw[i] = (wrow[i][x0] * (256 - t) + wrow[i][x1] * t) >> 8;
-    };
-
-    for (int y = 0; y < h; y++) {
-        weightRow(std::max(0, ((2 * y + 1) * 256 / LOW - 256) / 2));
-        uint8_t *o = &out->y[(size_t)y * w];
-        const uint8_t *rows[3];
-        for (int i = 0; i < count; i++)
-            rows[i] = &frames[i].y[(size_t)clampi(y + dy[i], 0, h - 1) * w];
-        for (int x = 0; x < w; x++) {
-            if ((x & (LOW / 2 - 1)) == 0)
-                pixelWeights(std::max(0, ((2 * x + 1) * 256 / LOW - 256) / 2));
-            int acc = 0;
-            for (int i = 0; i < count; i++)
-                acc += pw[i] * rows[i][clampi(x + dx[i], 0, w - 1)];
-            o[x] = (uint8_t)clampi((acc + WSCALE / 2) >> WSHIFT, 0, 255);
-        }
-    }
-
-    for (int y = 0; y < ch; y++) {
-        weightRow(std::max(0, ((4 * y + 2) * 256 / LOW - 256) / 2));
-        uint8_t *ou = &out->u[(size_t)y * cw];
-        uint8_t *ov = &out->v[(size_t)y * cw];
-        const uint8_t *ru[3], *rv[3];
+    for (int cy = 0; cy < ch; cy++) {
+        int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
+        int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
+        int ty = fy < 0 ? 0 : (fy & 255);
+        const uint8_t *yr0[3], *yr1[3], *ru[3], *rv[3];
         for (int i = 0; i < count; i++) {
-            size_t row = (size_t)clampi(y + dy[i] / 2, 0, ch - 1) * cw;
-            ru[i] = &frames[i].u[row];
-            rv[i] = &frames[i].v[row];
+            yr0[i] = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
+            yr1[i] = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
+            size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
+            ru[i] = &frames[i].u[crow];
+            rv[i] = &frames[i].v[crow];
         }
-        for (int x = 0; x < cw; x++) {
-            if ((x & (LOW / 4 - 1)) == 0)
-                pixelWeights(std::max(0, ((4 * x + 2) * 256 / LOW - 256) / 2));
+        uint8_t *o0 = &out->y[(size_t)(2 * cy) * w];
+        uint8_t *o1 = o0 + w;
+        uint8_t *ou = &out->u[(size_t)cy * cw];
+        uint8_t *ov = &out->v[(size_t)cy * cw];
+        for (int cx = 0; cx < cw; cx++) {
+            int fx = ((2 * cx + 1) * 256) / LOW - 128;
+            int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
+            int tx = fx < 0 ? 0 : (fx & 255);
+            int x0 = 2 * cx;
+            int g = (yr0[1][x0] + yr0[1][x0 + 1] + yr1[1][x0] + yr1[1][x0 + 1] + 2) >> 2;
+            const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
+                                     (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
+            const int bil[4] = { (256 - tx) * (256 - ty), tx * (256 - ty),
+                                 (256 - tx) * ty, tx * ty };
+            int64_t wk[4], sumw = 0;
+            for (int k = 0; k < 4; k++) {
+                wk[k] = (int64_t)bil[k] * rangeLut[abs(g - guide[node[k]])];
+                sumw += wk[k];
+            }
+            if (sumw < 256) {  /* no block resembles these pixels: plain bilinear */
+                sumw = 0;
+                for (int k = 0; k < 4; k++)
+                    sumw += (wk[k] = bil[k]);
+            }
+            int pw[3];
+            for (int i = 0; i < count; i++) {
+                int64_t a = 0;
+                for (int k = 0; k < 4; k++)
+                    a += wk[k] * wmap[i][node[k]];
+                pw[i] = (int)(a / sumw);
+            }
+            for (int px = 0; px < 2; px++) {
+                int acc0 = 0, acc1 = 0;
+                for (int i = 0; i < count; i++) {
+                    int sx = clampi(x0 + px + dx[i], 0, w - 1);
+                    acc0 += pw[i] * yr0[i][sx];
+                    acc1 += pw[i] * yr1[i][sx];
+                }
+                o0[x0 + px] = (uint8_t)clampi((acc0 + WSCALE / 2) >> WSHIFT, 0, 255);
+                o1[x0 + px] = (uint8_t)clampi((acc1 + WSCALE / 2) >> WSHIFT, 0, 255);
+            }
             int au = 0, av = 0;
             for (int i = 0; i < count; i++) {
-                int sx = clampi(x + dx[i] / 2, 0, cw - 1);
+                int sx = clampi(cx + dx[i] / 2, 0, cw - 1);
                 au += pw[i] * ru[i][sx];
                 av += pw[i] * rv[i][sx];
             }
-            ou[x] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
-            ov[x] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
+            ou[cx] = (uint8_t)clampi((au + WSCALE / 2) >> WSHIFT, 0, 255);
+            ov[cx] = (uint8_t)clampi((av + WSCALE / 2) >> WSHIFT, 0, 255);
         }
     }
 }
