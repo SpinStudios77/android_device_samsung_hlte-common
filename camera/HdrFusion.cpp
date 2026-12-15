@@ -63,7 +63,7 @@ const double CHROMA_SIGMA = 12.0;
  * The surroundings are the luma smoothed edge-aware over NIGHT_BASE_PASSES
  * passes (each one widens the area that is averaged).
  */
-const double NIGHT_LIFT = 2.4;
+const double NIGHT_LIFT = 1.6;
 const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
 const int NIGHT_BASE_PASSES = 6;
