@@ -54,12 +54,19 @@ const int GHOST_SLOPE = 24;
 const int CHROMA_RADIUS = 3;
 const double CHROMA_SIGMA = 12.0;
 /*
- * Night shadow lift: luma curve out = in ^ NIGHT_LIFT (on 0..1). Averaging
- * halves the noise, which leaves room to brighten the dark tones; highlights
- * barely move. Chroma follows with up to NIGHT_CHROMA_MAX gain.
+ * Night local tone mapping (see nightToneMap): every area is brightened by a
+ * gain chosen from the brightness of its surroundings b (0..1), the gain of the
+ * curve b + NIGHT_LIFT * b * (1 - b)^3, at most NIGHT_MAX_GAIN. Averaging halves
+ * the noise, which leaves room to open up the dark areas; bright areas barely
+ * move, and textures keep their contrast because one area shares one gain.
+ * Chroma follows with the square root of the gain, at most NIGHT_CHROMA_MAX.
+ * The surroundings are the luma smoothed edge-aware over NIGHT_BASE_PASSES
+ * passes (each one widens the area that is averaged).
  */
-const double NIGHT_LIFT = 0.8;
+const double NIGHT_LIFT = 2.4;
+const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
+const int NIGHT_BASE_PASSES = 6;
 /* Size of the full-resolution patch used for the one-pixel alignment refinement. */
 const int REFINE_W = 1024;
 const int REFINE_H = 768;
@@ -507,27 +514,124 @@ int NightMerger::finish(Frame *out) {
         }
     }
 
-    /*
-     * Shadow lift (see NIGHT_LIFT): luma through the curve; chroma scaled by
-     * the square root of the block's brightening so colours keep their
-     * saturation without boosting colour noise as much as luma.
-     */
-    uint8_t lift[256];
-    int32_t chromaGain[256];  /* 8.8 fixed point */
-    for (int v = 0; v < 256; v++) {
-        double l = 255.0 * pow(v / 255.0, NIGHT_LIFT);
-        lift[v] = (uint8_t)clampi((int)(l + 0.5), 0, 255);
-        double gain = v > 0 ? sqrt(l / v) : 1.0;
-        chromaGain[v] = (int32_t)(256.0 * std::min(gain, NIGHT_CHROMA_MAX) + 0.5);
-    }
-    for (size_t p = 0; p < out->y.size(); p++)
-        out->y[p] = lift[out->y[p]];
-    for (size_t j = 0; j < (size_t)cw * ch; j++) {
-        int32_t gain = chromaGain[guide[j]];
-        out->u[j] = (uint8_t)clampi(128 + (((out->u[j] - 128) * gain) >> 8), 0, 255);
-        out->v[j] = (uint8_t)clampi(128 + (((out->v[j] - 128) * gain) >> 8), 0, 255);
-    }
+    nightToneMap(out, NIGHT_LIFT);
     return used;
+}
+
+void nightToneMap(Frame *img, double lift) {
+    const int w = img->width, h = img->height;
+    const int cw = w / 2, ch = h / 2;
+    const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
+    const size_t ln = (size_t)lw * lh;
+
+    /* Block luma (mean of 16 samples of each LOW x LOW block), as in fuse(). */
+    const uint8_t *Y = img->y.data();
+    std::vector<uint8_t> guide(ln);
+    for (int by = 0; by < lh; by++) {
+        for (int bx = 0; bx < lw; bx++) {
+            int sum = 0;
+            for (int k = 0; k < 16; k++) {
+                int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
+                int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
+                sum += Y[(size_t)py * w + px];
+            }
+            guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
+        }
+    }
+    int rangeLut[256];
+    for (int d = 0; d < 256; d++)
+        rangeLut[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * RANGE_SIGMA * RANGE_SIGMA)) + 0.5);
+
+    /*
+     * Surroundings of each block: its luma smoothed edge-aware (cross-bilateral,
+     * separable, ranges from the unsmoothed block luma so dark objects don't
+     * borrow the brightness of the wall behind them, which would leave them dark
+     * with a lit rim). Several passes widen the area.
+     */
+    const int r = 7;
+    int spatial[2 * r + 1];
+    for (int k = -r; k <= r; k++)
+        spatial[k + r] = (int)(256.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))) + 0.5);
+    std::vector<int32_t> base(guide.begin(), guide.end()), tmp(ln);
+    for (int pass = 0; pass < 2 * NIGHT_BASE_PASSES; pass++) {
+        /* even passes: rows, from base into tmp; odd passes: columns, back into base */
+        const bool cols = pass & 1;
+        const std::vector<int32_t> &src = cols ? tmp : base;
+        std::vector<int32_t> &dst = cols ? base : tmp;
+        for (int y = 0; y < lh; y++) {
+            for (int x = 0; x < lw; x++) {
+                size_t j = (size_t)y * lw + x;
+                int g0 = guide[j];
+                int32_t norm = 0, acc = 0;  /* taps <= 4096, values <= 255, 15 taps */
+                for (int k = -r; k <= r; k++) {
+                    int xx = cols ? x : clampi(x + k, 0, lw - 1);
+                    int yy = cols ? clampi(y + k, 0, lh - 1) : y;
+                    size_t jj = (size_t)yy * lw + xx;
+                    int32_t wk = (spatial[k + r] * rangeLut[abs(g0 - guide[jj])]) >> 4;
+                    norm += wk;
+                    acc += wk * src[jj];
+                }
+                dst[j] = norm > 0 ? (acc + norm / 2) / norm : src[j];
+            }
+        }
+    }
+
+    /* Luma gain (8.8 fixed point) for each surroundings level, and its chroma gain. */
+    int32_t gainLut[256], chromaLut[256];
+    for (int b = 0; b < 256; b++) {
+        double x = b / 255.0;
+        double gain = std::min(1.0 + lift * (1.0 - x) * (1.0 - x) * (1.0 - x), NIGHT_MAX_GAIN);
+        gainLut[b] = (int32_t)(256.0 * gain + 0.5);
+        chromaLut[b] = (int32_t)(256.0 * std::min(sqrt(gain), NIGHT_CHROMA_MAX) + 0.5);
+    }
+
+    /*
+     * Apply, 2x2 pixels (one chroma sample) at a time, with the surroundings
+     * upsampled like fuse()'s weights (joint bilateral: the four nearest
+     * blocks, by bilinear distance and by how close their luma is to these
+     * pixels'), so a gain never crosses a strong edge.
+     */
+    for (int cy = 0; cy < ch; cy++) {
+        int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
+        int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
+        int ty = fy < 0 ? 0 : (fy & 255);
+        uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
+        uint8_t *y1 = y0 + w;
+        uint8_t *u = &img->u[(size_t)cy * cw];
+        uint8_t *v = &img->v[(size_t)cy * cw];
+        for (int cx = 0; cx < cw; cx++) {
+            int fx = ((2 * cx + 1) * 256) / LOW - 128;
+            int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
+            int tx = fx < 0 ? 0 : (fx & 255);
+            int x0 = 2 * cx;
+            int g = (y0[x0] + y0[x0 + 1] + y1[x0] + y1[x0 + 1] + 2) >> 2;
+            const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
+                                     (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
+            const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
+                                     ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
+            int32_t wk[4], sumw = 0;
+            for (int k = 0; k < 4; k++) {
+                wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
+                sumw += wk[k];
+            }
+            if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
+                sumw = 0;
+                for (int k = 0; k < 4; k++)
+                    sumw += (wk[k] = bil[k] << 8);
+            }
+            int32_t a = 0;  /* <= 4 * 65536 * 255 < 2^27 */
+            for (int k = 0; k < 4; k++)
+                a += wk[k] * base[node[k]];
+            const int b = clampi((a + sumw / 2) / sumw, 0, 255);
+            const int32_t gy = gainLut[b], gc = chromaLut[b];
+            y0[x0] = (uint8_t)std::min((y0[x0] * gy + 128) >> 8, 255);
+            y0[x0 + 1] = (uint8_t)std::min((y0[x0 + 1] * gy + 128) >> 8, 255);
+            y1[x0] = (uint8_t)std::min((y1[x0] * gy + 128) >> 8, 255);
+            y1[x0 + 1] = (uint8_t)std::min((y1[x0 + 1] * gy + 128) >> 8, 255);
+            u[cx] = (uint8_t)clampi(128 + (((u[cx] - 128) * gc) >> 8), 0, 255);
+            v[cx] = (uint8_t)clampi(128 + (((v[cx] - 128) * gc) >> 8), 0, 255);
+        }
+    }
 }
 
 void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {

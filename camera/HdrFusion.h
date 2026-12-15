@@ -86,8 +86,8 @@ class Aligner {
  * Multi-frame noise reduction ("night" shots): frames taken at the same
  * exposure are aligned to the first one and averaged, with areas that moved
  * left out (ghost rejection), then the chroma gets a light edge-aware
- * smoothing. Frames are added as they arrive, so only the first frame and the
- * running sums are kept.
+ * smoothing and the shadows are opened up (nightToneMap). Frames are added as
+ * they arrive, so only the first frame and the running sums are kept.
  */
 class NightMerger {
   public:
@@ -120,6 +120,17 @@ class NightMerger {
     std::vector<uint16_t> mSumY, mSumU, mSumV;  /* per pixel / chroma sample */
     std::vector<uint8_t> mCount;                /* frames used, per 2x2 block */
 };
+
+/*
+ * Brief: local tone mapping of a night shot: each area is brightened by a gain
+ *        chosen from its edge-aware surroundings (dark areas up to NIGHT_MAX_GAIN,
+ *        bright ones barely), so shadows open up and textures keep their contrast.
+ *        NightMerger::finish() runs it; exposed for the host preview tool.
+ * Params: img - the image, changed in place; lift - strength of the shadow curve
+ *         (the gain of surroundings b on 0..1 is 1 + lift * (1 - b)^3).
+ * Returns: nothing.
+ */
+void nightToneMap(Frame *img, double lift);
 
 /*
  * Brief: estimate the translation of each frame relative to a reference frame,
