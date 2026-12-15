@@ -53,6 +53,16 @@ const int GHOST_SLOPE = 24;
 /* Chroma smoothing of night shots: radius (chroma pixels) and luma range sigma. */
 const int CHROMA_RADIUS = 3;
 const double CHROMA_SIGMA = 12.0;
+/*
+ * Night shadow lift: luma curve out = in ^ NIGHT_LIFT (on 0..1). Averaging
+ * halves the noise, which leaves room to brighten the dark tones; highlights
+ * barely move. Chroma follows with up to NIGHT_CHROMA_MAX gain.
+ */
+const double NIGHT_LIFT = 0.8;
+const double NIGHT_CHROMA_MAX = 1.4;
+/* Size of the full-resolution patch used for the one-pixel alignment refinement. */
+const int REFINE_W = 1024;
+const int REFINE_H = 768;
 
 /*
  * Brief: round up to a multiple of a power of two.
@@ -244,6 +254,27 @@ void Aligner::setReference(const Frame &ref) {
     }
     /* A flat reference (dark, featureless) gives no reliable match. */
     mFlat = trustedShare(mEb[0]) < 0.02;
+
+    /*
+     * Full-resolution patch (centre of the frame, away from the borders by more
+     * than the largest shift) for the final one-pixel refinement: the pyramid
+     * only resolves even shifts, and a one-pixel error softens merged detail.
+     */
+    mPw = std::min(ref.width - 2 * (MAX_SHIFT + 2), REFINE_W);
+    mPh = std::min(ref.height - 2 * (MAX_SHIFT + 2), REFINE_H);
+    if (mPw < 64 || mPh < 64) {
+        mPw = mPh = 0;
+        return;
+    }
+    mPx = (ref.width - mPw) / 2;
+    mPy = (ref.height - mPh) / 2;
+    Gray patch;
+    patch.w = mPw;
+    patch.h = mPh;
+    patch.p.resize((size_t)mPw * mPh);
+    for (int y = 0; y < mPh; y++)
+        memcpy(&patch.p[(size_t)y * mPw], &ref.y[(size_t)(mPy + y) * ref.width + mPx], mPw);
+    bitmaps(patch, &mPtb, &mPeb);
 }
 
 void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
@@ -288,6 +319,53 @@ void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
     /* Level 0 is half resolution: full-resolution shifts are even. */
     *dx = clampi(sx * 2, -MAX_SHIFT, MAX_SHIFT);
     *dy = clampi(sy * 2, -MAX_SHIFT, MAX_SHIFT);
+
+    /*
+     * Refine to the pixel on the full-resolution patch: bitmaps of the frame's
+     * patch at the even shift with a one-pixel margin, then the 9 neighbours
+     * (the centre first, winning ties).
+     */
+    if (mPw == 0)
+        return;
+    const int fw = mPw + 2, fh = mPh + 2;
+    const int fx0 = mPx + *dx - 1, fy0 = mPy + *dy - 1;
+    if (fx0 < 0 || fy0 < 0 || fx0 + fw > f.width || fy0 + fh > f.height)
+        return;
+    Gray patch;
+    patch.w = fw;
+    patch.h = fh;
+    patch.p.resize((size_t)fw * fh);
+    for (int y = 0; y < fh; y++)
+        memcpy(&patch.p[(size_t)y * fw], &f.y[(size_t)(fy0 + y) * f.width + fx0], fw);
+    std::vector<uint8_t> tb, eb;
+    bitmaps(patch, &tb, &eb);
+    auto cost = [&](int ox, int oy) {
+        uint64_t err = 0;
+        for (int y = 0; y < mPh; y++) {
+            const uint8_t *a = &mPtb[(size_t)y * mPw], *ae = &mPeb[(size_t)y * mPw];
+            const uint8_t *b = &tb[(size_t)(y + 1 + oy) * fw + 1 + ox];
+            const uint8_t *be = &eb[(size_t)(y + 1 + oy) * fw + 1 + ox];
+            for (int x = 0; x < mPw; x++)
+                err += (a[x] ^ b[x]) & ae[x] & be[x];
+        }
+        return err;
+    };
+    int bx = 0, by = 0;
+    uint64_t best = cost(0, 0);
+    for (int oy = -1; oy <= 1; oy++) {
+        for (int ox = -1; ox <= 1; ox++) {
+            if (!ox && !oy)
+                continue;
+            uint64_t e = cost(ox, oy);
+            if (e < best) {
+                best = e;
+                bx = ox;
+                by = oy;
+            }
+        }
+    }
+    *dx = clampi(*dx + bx, -MAX_SHIFT, MAX_SHIFT);
+    *dy = clampi(*dy + by, -MAX_SHIFT, MAX_SHIFT);
 }
 
 void align(const Frame *frames, int count, int ref, int *dx, int *dy) {
@@ -427,6 +505,27 @@ int NightMerger::finish(Frame *out) {
                 dv[j] = (uint8_t)((av + norm / 2) / norm);
             }
         }
+    }
+
+    /*
+     * Shadow lift (see NIGHT_LIFT): luma through the curve; chroma scaled by
+     * the square root of the block's brightening so colours keep their
+     * saturation without boosting colour noise as much as luma.
+     */
+    uint8_t lift[256];
+    int32_t chromaGain[256];  /* 8.8 fixed point */
+    for (int v = 0; v < 256; v++) {
+        double l = 255.0 * pow(v / 255.0, NIGHT_LIFT);
+        lift[v] = (uint8_t)clampi((int)(l + 0.5), 0, 255);
+        double gain = v > 0 ? sqrt(l / v) : 1.0;
+        chromaGain[v] = (int32_t)(256.0 * std::min(gain, NIGHT_CHROMA_MAX) + 0.5);
+    }
+    for (size_t p = 0; p < out->y.size(); p++)
+        out->y[p] = lift[out->y[p]];
+    for (size_t j = 0; j < (size_t)cw * ch; j++) {
+        int32_t gain = chromaGain[guide[j]];
+        out->u[j] = (uint8_t)clampi(128 + (((out->u[j] - 128) * gain) >> 8), 0, 255);
+        out->v[j] = (uint8_t)clampi(128 + (((out->v[j] - 128) * gain) >> 8), 0, 255);
     }
     return used;
 }

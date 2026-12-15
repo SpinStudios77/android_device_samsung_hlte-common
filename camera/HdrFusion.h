@@ -66,8 +66,8 @@ class Aligner {
     /*
      * Brief: shift of a frame relative to the reference.
      * Params: f - the frame (same size as the reference); dx/dy - out: offset to add
-     *         to reference coordinates to read the same scene point in f (even
-     *         numbers; 0 when the reference is too flat to measure).
+     *         to reference coordinates to read the same scene point in f, to the
+     *         pixel (0 when the reference is too flat to measure).
      * Returns: nothing.
      */
     void shiftOf(const Frame &f, int *dx, int *dy) const;
@@ -77,6 +77,9 @@ class Aligner {
     bool mFlat = true;
     std::vector<int> mW, mH;                       /* per level size */
     std::vector<std::vector<uint8_t>> mTb, mEb;    /* per level threshold/exclusion bitmaps */
+    /* Full-resolution patch of the reference for the final one-pixel refinement. */
+    int mPx = 0, mPy = 0, mPw = 0, mPh = 0;
+    std::vector<uint8_t> mPtb, mPeb;
 };
 
 /*
