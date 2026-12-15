@@ -146,4 +146,9 @@
          Settings and on by default. -->
     <bool name="config_proximityCheckOnWake">true</bool>
     <bool name="config_proximityCheckOnWakeEnabledByDefault">true</bool>
+    <!-- The sensor hub's near threshold (calibration + 60, ~185) is kept for the Doze hand-wave
+         and pocket gestures; the wake check only blocks when the raw reflection reaches 400
+         (pocket, ear or a hand close to the glass; idle ~135, finger on the glass ~1000). -->
+    <string name="config_proximityCheckOnWakeRawNode" translatable="false">/sys/class/sensors/proximity_sensor/raw_data</string>
+    <integer name="config_proximityCheckOnWakeRawNearThreshold">400</integer>
 </resources>
