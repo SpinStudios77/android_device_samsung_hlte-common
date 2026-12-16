@@ -110,6 +110,8 @@
     <!-- Always-on display: the command-mode panel stays lit from its own frame memory while
          the SoC sleeps (kernel low-power doze), so it costs little. Off by default. -->
     <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
+    <!-- AOSP turns it on by default once available; keep it opt-in. -->
+    <bool name="config_dozeAlwaysOnEnabled">false</bool>
 
     <!-- Let the SoC suspend whenever nothing holds it awake, not only when the display is fully
          OFF: in DOZE (always-on display, ambient pulses) the coupled mode kept autosuspend off

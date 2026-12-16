@@ -8,4 +8,9 @@
          the privacy dot (dot + 20 dp) shows as a wide gap at the end of the
          status bar. Keep a small margin so the dot still fits. -->
     <dimen name="ongoing_appops_dot_min_padding">2dp</dimen>
+
+    <!-- Always-on display burn-in protection: the AOSP sideways drift of 8 dp moves the
+         content about 4 px a minute, which hardly spreads the wear on this old AMOLED.
+         Triple the sideways range (the vertical range stays 50 dp). -->
+    <dimen name="burn_in_prevention_offset_x">24dp</dimen>
 </resources>
