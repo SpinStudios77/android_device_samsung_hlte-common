@@ -37,4 +37,11 @@
         <item>bottom_end:camera</item>
     </string-array>
 
+    <!-- Doze (ambient display, always-on display) asks for the real DOZE / DOZE_SUSPEND display
+         states instead of ON. The kernel keeps the command-mode panel lit in those states and lets
+         the SoC suspend (mdss low-power doze), so the CPU no longer stays awake while the clock
+         shows. -->
+    <bool name="doze_display_state_supported">true</bool>
+    <bool name="doze_suspend_display_state_supported">true</bool>
+
 </resources>
