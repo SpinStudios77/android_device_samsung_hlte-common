@@ -29,6 +29,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -132,9 +133,9 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
  * are the HAL's JPEG, decoded and re-encoded with its own EXIF on a worker
  * thread; persist.vendor.camera.photo_nr=0 turns that off.
  */
-#define PHOTO_NR_STRENGTH 2.0
+#define PHOTO_NR_STRENGTH 1.5
 #define PHOTO_CHROMA_RADIUS 8
-#define HDR_NR_STRENGTH 2.0
+#define HDR_NR_STRENGTH 1.5
 #define HDR_CHROMA_RADIUS 6
 #define NR_CHROMA_SIGMA 12.0
 /* Smallest picture that gets it (all front camera photo sizes from 1280x720 up). */
@@ -540,6 +541,27 @@ static bool shot_next_frame(hdr::Frame *f)
 }
 
 /*
+ * Brief: the EXIF of a merged shot: the camera's make, this phone's model, the
+ *        capture date and time, the orientation and a thumbnail.
+ * Params: rotation - clockwise display rotation; captured - capture time.
+ * Returns: the EXIF values for hdr::encodeJpeg.
+ */
+static hdr::ExifInfo shot_exif(int rotation, time_t captured)
+{
+    hdr::ExifInfo exif;
+    exif.rotation = rotation;
+    exif.make = "SAMSUNG";  /* what the HAL writes for regular photos */
+    char model[PROPERTY_VALUE_MAX];
+    property_get("ro.product.model", model, "");
+    exif.model = model;
+    struct tm local;
+    char when[32];
+    if (localtime_r(&captured, &local) && strftime(when, sizeof(when), "%Y:%m:%d %H:%M:%S", &local))
+        exif.dateTime = when;
+    return exif;
+}
+
+/*
  * Brief: worker of one multi-frame capture: HDR fuses the -2/0/+2 EV bracket,
  *        night averages the same-exposure burst as frames arrive; then encode a
  *        JPEG and send it to the app as the compressed image.
@@ -561,6 +583,7 @@ static void shot_worker()
         return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
     };
     auto t0 = std::chrono::steady_clock::now();
+    const time_t captured = time(nullptr);  /* the shot's date and time, for its EXIF */
     hdr::Frame result;
     int used = 0;
 
@@ -612,7 +635,7 @@ static void shot_worker()
 
     auto t3 = std::chrono::steady_clock::now();
     std::vector<uint8_t> jpeg;
-    bool ok = used > 0 && hdr::encodeJpeg(result, quality, rotation, &jpeg);
+    bool ok = used > 0 && hdr::encodeJpeg(result, quality, shot_exif(rotation, captured), &jpeg);
     result = hdr::Frame();
     ALOGI("%s: jpeg %lld ms, %zu bytes, total %lld ms", mode == SHOT_HDR ? "HDR" : "Night",
           ms(t3, std::chrono::steady_clock::now()), jpeg.size(),

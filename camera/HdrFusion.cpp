@@ -1375,20 +1375,170 @@ bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compr
     return true;
 }
 
+/* One EXIF (TIFF) directory entry: tag, type (2 ASCII, 3 SHORT, 4 LONG), count, value bytes. */
+struct IfdEntry {
+    uint16_t tag;
+    uint16_t type;
+    uint32_t count;
+    std::vector<uint8_t> value;  /* little endian */
+};
+
+/*
+ * Brief: make IFD entries of the three types used here.
+ * Params: tag - EXIF tag; s / v - the value.
+ * Returns: the entry.
+ */
+IfdEntry asciiEntry(uint16_t tag, const std::string &s) {
+    std::vector<uint8_t> v(s.begin(), s.end());
+    v.push_back(0);
+    return { tag, 2, (uint32_t)v.size(), v };
+}
+IfdEntry shortEntry(uint16_t tag, uint16_t v) {
+    return { tag, 3, 1, { (uint8_t)v, (uint8_t)(v >> 8) } };
+}
+IfdEntry longEntry(uint16_t tag, uint32_t v) {
+    return { tag, 4, 1, { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) } };
+}
+
+/*
+ * Brief: write a little-endian 32-bit value into a buffer.
+ * Params: b - buffer; at - offset; v - value.
+ * Returns: nothing.
+ */
+void put32(std::vector<uint8_t> &b, size_t at, uint32_t v) {
+    for (int i = 0; i < 4; i++)
+        b[at + i] = (uint8_t)(v >> (8 * i));
+}
+
+/*
+ * Brief: append one IFD (entries sorted by tag) and the values that don't fit
+ *        in their entry to a TIFF buffer (offsets are from the TIFF header at 0).
+ * Params: t - the TIFF buffer; e - the entries; valuePos - receives, per entry,
+ *         where its value or value offset is (to patch pointers later).
+ * Returns: position of the IFD's next-IFD link (0 = none, patch to chain one).
+ */
+size_t writeIfd(std::vector<uint8_t> &t, const std::vector<IfdEntry> &e, std::vector<size_t> *valuePos) {
+    const size_t start = t.size();
+    const size_t dataStart = start + 2 + 12 * e.size() + 4;
+    std::vector<uint8_t> data;
+    auto add16 = [&t](uint16_t v) { t.push_back((uint8_t)v); t.push_back((uint8_t)(v >> 8)); };
+    auto add32 = [&t](uint32_t v) { for (int i = 0; i < 4; i++) t.push_back((uint8_t)(v >> (8 * i))); };
+    add16((uint16_t)e.size());
+    for (const IfdEntry &x : e) {
+        add16(x.tag);
+        add16(x.type);
+        add32(x.count);
+        valuePos->push_back(t.size());
+        if (x.value.size() <= 4) {
+            for (size_t i = 0; i < 4; i++)
+                t.push_back(i < x.value.size() ? x.value[i] : 0);
+        } else {
+            add32((uint32_t)(dataStart + data.size()));
+            data.insert(data.end(), x.value.begin(), x.value.end());
+            if (data.size() & 1)
+                data.push_back(0);  /* values start on word boundaries */
+        }
+    }
+    const size_t next = t.size();
+    add32(0);
+    t.insert(t.end(), data.begin(), data.end());
+    return next;
+}
+
+/*
+ * Brief: shrink a Frame by area averaging.
+ * Params: img - the image; tw/th - output size (even); out - receives it.
+ * Returns: nothing.
+ */
+void shrinkFrame(const Frame &img, int tw, int th, Frame *out) {
+    out->width = tw;
+    out->height = th;
+    out->y.resize((size_t)tw * th);
+    out->u.resize((size_t)(tw / 2) * (th / 2));
+    out->v.resize(out->u.size());
+    /* plane: average the source rectangle of each output sample */
+    auto shrink = [](const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh) {
+        for (int y = 0; y < dh; y++) {
+            const int y0 = y * sh / dh, y1 = std::max(y0 + 1, (y + 1) * sh / dh);
+            for (int x = 0; x < dw; x++) {
+                const int x0 = x * sw / dw, x1 = std::max(x0 + 1, (x + 1) * sw / dw);
+                uint32_t sum = 0;
+                for (int yy = y0; yy < y1; yy++)
+                    for (int xx = x0; xx < x1; xx++)
+                        sum += src[(size_t)yy * sw + xx];
+                const uint32_t n = (uint32_t)((y1 - y0) * (x1 - x0));
+                dst[(size_t)y * dw + x] = (uint8_t)((sum + n / 2) / n);
+            }
+        }
+    };
+    shrink(img.y.data(), img.width, img.height, out->y.data(), tw, th);
+    shrink(img.u.data(), img.width / 2, img.height / 2, out->u.data(), tw / 2, th / 2);
+    shrink(img.v.data(), img.width / 2, img.height / 2, out->v.data(), tw / 2, th / 2);
+}
+
+/*
+ * Brief: build the APP1 EXIF payload of a merged shot: IFD0 (make, model,
+ *        orientation, date and time, EXIF pointer), the EXIF IFD (original
+ *        date and time, pixel size) and IFD1 with a JPEG thumbnail.
+ * Params: img - the image (for its size and the thumbnail); exif - the values.
+ * Returns: the payload ("Exif\0\0" + TIFF).
+ */
+std::vector<uint8_t> buildExif(const Frame &img, const ExifInfo &exif) {
+    std::vector<uint8_t> t = { 'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00 };  /* IFD0 at 8 */
+    std::vector<IfdEntry> ifd0;
+    if (!exif.make.empty())
+        ifd0.push_back(asciiEntry(0x010F, exif.make));
+    if (!exif.model.empty())
+        ifd0.push_back(asciiEntry(0x0110, exif.model));
+    ifd0.push_back(shortEntry(0x0112, (uint16_t)exifOrientation(exif.rotation)));
+    if (!exif.dateTime.empty())
+        ifd0.push_back(asciiEntry(0x0132, exif.dateTime));
+    ifd0.push_back(longEntry(0x8769, 0));  /* EXIF IFD pointer, patched below */
+    std::vector<size_t> pos0;
+    const size_t next0 = writeIfd(t, ifd0, &pos0);
+
+    put32(t, pos0.back(), (uint32_t)t.size());
+    std::vector<IfdEntry> ifdExif;
+    if (!exif.dateTime.empty()) {
+        ifdExif.push_back(asciiEntry(0x9003, exif.dateTime));  /* DateTimeOriginal */
+        ifdExif.push_back(asciiEntry(0x9004, exif.dateTime));  /* DateTimeDigitized */
+    }
+    ifdExif.push_back(longEntry(0xA002, (uint32_t)img.width));   /* PixelXDimension */
+    ifdExif.push_back(longEntry(0xA003, (uint32_t)img.height));  /* PixelYDimension */
+    std::vector<size_t> posE;
+    writeIfd(t, ifdExif, &posE);
+
+    if (exif.thumbnail && img.width >= 16 && img.height >= 16) {
+        /* 512 pixels wide, same aspect, even height (the camera's own is 512x384) */
+        const int tw = 512, th = std::max(2, (int)lround(512.0 * img.height / img.width) & ~1);
+        Frame small;
+        shrinkFrame(img, tw, th, &small);
+        std::vector<uint8_t> thumb;
+        if (encodeFrame(small, 80, [](j_compress_ptr) {}, &thumb) &&
+                t.size() + thumb.size() + 64 < 65000) {  /* APP1 holds at most 64 KB */
+            put32(t, next0, (uint32_t)t.size());
+            std::vector<IfdEntry> ifd1 = {
+                shortEntry(0x0103, 6),   /* Compression: JPEG */
+                longEntry(0x0201, 0),    /* JPEGInterchangeFormat, patched below */
+                longEntry(0x0202, (uint32_t)thumb.size()),
+            };
+            std::vector<size_t> pos1;
+            writeIfd(t, ifd1, &pos1);
+            put32(t, pos1[1], (uint32_t)t.size());
+            t.insert(t.end(), thumb.begin(), thumb.end());
+        }
+    }
+    std::vector<uint8_t> payload = { 'E', 'x', 'i', 'f', 0, 0 };
+    payload.insert(payload.end(), t.begin(), t.end());
+    return payload;
+}
+
 }  // namespace
 
-bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg) {
-    return encodeFrame(img, quality, [rotation](j_compress_ptr cinfo) {
-        /* APP1 EXIF with only the orientation (TIFF little endian, one IFD entry). */
-        const uint8_t orient = (uint8_t)exifOrientation(rotation);
-        const uint8_t exif[] = {
-            'E', 'x', 'i', 'f', 0, 0,
-            'I', 'I', 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00,  /* header, IFD0 at 8 */
-            0x01, 0x00,                                    /* one entry */
-            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orient, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,                        /* no next IFD */
-        };
-        jpeg_write_marker(cinfo, JPEG_APP0 + 1, exif, sizeof(exif));
+bool encodeJpeg(const Frame &img, int quality, const ExifInfo &exif, std::vector<uint8_t> *jpeg) {
+    const std::vector<uint8_t> app1 = buildExif(img, exif);
+    return encodeFrame(img, quality, [&app1](j_compress_ptr cinfo) {
+        jpeg_write_marker(cinfo, JPEG_APP0 + 1, app1.data(), (unsigned int)app1.size());
     }, jpeg);
 }
 

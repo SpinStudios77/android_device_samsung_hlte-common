@@ -28,6 +28,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <string>
 #include <vector>
 
 namespace hdr {
@@ -193,14 +194,24 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
  */
 void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out);
 
+/* What the EXIF of a merged (HDR / night) shot says. */
+struct ExifInfo {
+    int rotation = 0;        /* clockwise degrees the image must be turned for display */
+    std::string make;        /* e.g. "SAMSUNG" (left out when empty) */
+    std::string model;       /* e.g. "SM-N9005" (left out when empty) */
+    std::string dateTime;    /* "YYYY:MM:DD HH:MM:SS", local time (left out when empty) */
+    bool thumbnail = true;   /* embed a 512-pixel-wide JPEG thumbnail, as the camera does */
+};
+
 /*
- * Brief: encode a Frame as a baseline JPEG (4:2:0) with an EXIF orientation tag.
- * Params: img - the image; quality - 1..100; rotation - clockwise degrees the
- *         image must be turned for display (0, 90, 180, 270);
+ * Brief: encode a Frame as a baseline JPEG (4:2:0) with an EXIF block like the
+ *        camera's own: make, model, date and time, orientation, pixel size and
+ *        a thumbnail (gallery apps show that one first).
+ * Params: img - the image; quality - 1..100; exif - what the EXIF says;
  *         jpeg - receives the file bytes.
  * Returns: true on success.
  */
-bool encodeJpeg(const Frame &img, int quality, int rotation, std::vector<uint8_t> *jpeg);
+bool encodeJpeg(const Frame &img, int quality, const ExifInfo &exif, std::vector<uint8_t> *jpeg);
 
 /*
  * Brief: encode a Frame as a baseline JPEG (4:2:0) carrying over the original
