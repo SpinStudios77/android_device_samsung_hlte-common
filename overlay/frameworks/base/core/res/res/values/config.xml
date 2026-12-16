@@ -111,6 +111,13 @@
          the SoC sleeps (kernel low-power doze), so it costs little. Off by default. -->
     <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
 
+    <!-- Let the SoC suspend whenever nothing holds it awake, not only when the display is fully
+         OFF: in DOZE (always-on display, ambient pulses) the coupled mode kept autosuspend off
+         (PowerManager.SuspendLockout), so the CPU never slept while the clock showed. The power
+         HAL's interactive mode then follows the screen policy instead of the display state. -->
+    <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
+    <bool name="config_powerDecoupleInteractiveModeFromDisplay">true</bool>
+
     <!-- Default screen brightness setting.
          Must be in the range specified by minimum and maximum. -->
     <integer name="config_screenBrightnessSettingDefault">102</integer>
