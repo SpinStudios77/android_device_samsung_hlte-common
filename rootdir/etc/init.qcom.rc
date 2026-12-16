@@ -423,11 +423,16 @@ on property:sys.boot_completed=1
     write /sys/devices/system/cpu/cpu2/cpufreq/scaling_governor "interactive"
     write /sys/devices/system/cpu/cpu3/cpufreq/scaling_governor "interactive"
     # Above 1.5 GHz a busy core climbs every 10 ms sample instead of every 19 ms,
-    # so big tasks reach the top speeds sooner; the first step from hispeed still
+    # so big tasks reach 1.96 GHz sooner; the first step from hispeed still
     # waits 19 ms, so short background bursts stay at 1.19 GHz.
-    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "19000 1497600:9900"
+    # The top speeds cost the most energy (2.5 GHz is an overclock at a higher
+    # voltage), so above 1.96 GHz the climb waits 30 ms, above 2.27 GHz 60 ms,
+    # and each top step needs a higher load (90/95/97 %): a fully busy core at
+    # 1.73 GHz now stops at 1.96 GHz instead of jumping to 2.27 GHz. Same feel,
+    # better battery (user-tested 2026-12-16; awake time at 2.5 GHz was 8 %).
+    write /sys/devices/system/cpu/cpufreq/interactive/above_hispeed_delay "19000 1497600:9900 1958400:30000 2265600:60000"
     write /sys/devices/system/cpu/cpufreq/interactive/go_hispeed_load 80
-    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "70 1500000:80 1800000:85"
+    write /sys/devices/system/cpu/cpufreq/interactive/target_loads "70 1497600:80 1728000:85 1958400:90 2265600:95 2419200:97"
     write /sys/devices/system/cpu/cpufreq/interactive/min_sample_time 79000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_rate 10000
     write /sys/devices/system/cpu/cpufreq/interactive/timer_slack 30000
