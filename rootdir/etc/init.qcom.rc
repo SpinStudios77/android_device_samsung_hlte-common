@@ -124,13 +124,15 @@ on boot
     chown wifi wifi /sys/module/dhd/parameters/firmware_path
     chown wifi wifi /sys/module/dhd/parameters/nvram_path
 
-    # zram swap from fstab.qcom (1 GiB). lz4 with one stream per core; no swap
-    # read-ahead and full swappiness suit compressed RAM on a 3 GB device.
-    write /sys/block/zram0/comp_algorithm lz4
-    write /sys/block/zram0/max_comp_streams 4
-    write /proc/sys/vm/page-cluster 0
-    write /proc/sys/vm/swappiness 100
-    swapon_all /vendor/etc/fstab.qcom
+    # No zram swap (dropped 2026-12-17, the user preferred the phone without it):
+    # swapping cost kswapd CPU time (126 s in 1 h 36 min) and swap-in stalls on
+    # this 3.4 kernel. Without swap, 3 GB keeps 20-30 apps cached; when far more
+    # pile up, the low memory killer closes a batch of cached apps instead.
+    # lmk_fast_run 0: with 1, while kswapd balanced the 552 MB lowmem zone the
+    # in-kernel low memory killer counted only that zone's free and file pages,
+    # and it killed cached apps in bursts with 1.2 GB available (10 in 3 s; 10-14
+    # cached apps). With 0: 20-35 cached apps, about half the kills.
+    write /sys/module/lowmemorykiller/parameters/lmk_fast_run 0
 
 # msm specific files that need to be created on /data
 on post-fs-data
@@ -444,6 +446,8 @@ on property:sys.boot_completed=1
     # scrolling jank (Settings/app drawer kernel-touch runs, 2026-12-14) but 1% of
     # idle time at >= 1.5 GHz instead of 22-28%, as every short background burst
     # used to jump to 1.5 GHz and stay there for min_sample_time.
+    # Adreno idler retested 2026-12-17 on the current tuning: same jank, and
+    # slightly higher GPU clocks while scrolling, so it stays off.
     write /sys/module/adreno_idler/parameters/adreno_idler_active N
     write /sys/devices/system/cpu/cpufreq/interactive/io_is_busy 0
 
