@@ -9,8 +9,11 @@
          status bar. Keep a small margin so the dot still fits. -->
     <dimen name="ongoing_appops_dot_min_padding">2dp</dimen>
 
-    <!-- Always-on display burn-in protection: the AOSP sideways drift of 8 dp moves the
-         content about 4 px a minute, which hardly spreads the wear on this old AMOLED.
-         Triple the sideways range (the vertical range stays 50 dp). -->
-    <dimen name="burn_in_prevention_offset_x">24dp</dimen>
+    <!-- Always-on display burn-in protection for this old AMOLED: AOSP drifts the content
+         only 8 dp sideways and 50 dp up/down. Spread it wider: 40 dp sideways (to the right
+         for the clock, which sits on the left with ~100 dp free on its right; both ways for
+         the centred charging text) and 64 dp up/down (the top is clamped below the status
+         bar area). SystemUI also sweeps these ranges faster (BurnInHelper periods). -->
+    <dimen name="burn_in_prevention_offset_x">40dp</dimen>
+    <dimen name="burn_in_prevention_offset_y">64dp</dimen>
 </resources>
