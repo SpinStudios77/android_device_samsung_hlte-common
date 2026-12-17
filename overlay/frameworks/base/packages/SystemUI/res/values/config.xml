@@ -37,11 +37,14 @@
         <item>bottom_end:camera</item>
     </string-array>
 
-    <!-- Doze (ambient display, always-on display) asks for the real DOZE / DOZE_SUSPEND display
-         states instead of ON. The kernel keeps the command-mode panel lit in those states and lets
-         the SoC suspend (mdss low-power doze), so the CPU no longer stays awake while the clock
-         shows. -->
+    <!-- Doze (ambient display, always-on display) asks for the real DOZE display state instead of
+         ON. The kernel keeps the command-mode panel lit in it and lets the SoC suspend (mdss
+         low-power doze; autosuspend is decoupled from the display), so the CPU no longer stays
+         awake while the clock shows.
+         Not DOZE_SUSPEND: the msm8974 HWC drops every frame in that state, and SystemUI never
+         switches back to DOZE to redraw, so the AOD's media line (and other content) stayed
+         stale until a brightness change happened to switch the state. -->
     <bool name="doze_display_state_supported">true</bool>
-    <bool name="doze_suspend_display_state_supported">true</bool>
+    <bool name="doze_suspend_display_state_supported">false</bool>
 
 </resources>
