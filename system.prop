@@ -64,6 +64,12 @@ ro.recovery.skip_ev_rel_input=true
 # Sensors
 debug.sensors=1
 
+# Off-mode charging: the charger uses its built-in health code (the same stock implementation as
+# our health HAL service) instead of looking the service up: on this 3.4 kernel hwservicemanager
+# stopped answering when the charger asked before the HAL registered, and the charging animation
+# never started (the bootloader's battery picture stayed on screen)
+ro.charger.use_builtin_health=true
+
 # Thermal: thermal-engine logs every sensor reading and every cap it sets at info level, up to
 # ~90 lines/s while throttling; keep only its warnings and errors
 log.tag.ThermalEngine=W
