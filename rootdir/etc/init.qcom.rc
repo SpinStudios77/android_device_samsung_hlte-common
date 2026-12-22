@@ -478,6 +478,12 @@ on property:sys.boot_completed=1
     write /sys/module/blu_plug/parameters/min_online 2
     write /sys/module/blu_plug/parameters/enabled 1
 
+    # Let a waking task look for an idle core. With 0 (the kernel's default) it stays on the core
+    # that woke it, so an app's main thread and its RenderThread kept waiting for each other while
+    # another core was idle. Shade: 54 -> 60 % of the frames on time, app drawer: 6 -> 4.5 % late;
+    # same clock cycles and clock speeds for the same work.
+    write /proc/sys/kernel/sched_wake_to_idle 1
+
     # Symlink directories to access telephony.db and preferred-apn.xml required by libsec-ril
     symlink /data/user_de/0/com.android.providers.telephony/databases /data/data/com.android.providers.telephony/databases
     symlink /data/user_de/0/com.android.providers.telephony/shared_prefs /data/data/com.android.providers.telephony/shared_prefs
