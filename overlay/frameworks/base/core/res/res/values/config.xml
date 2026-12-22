@@ -290,4 +290,14 @@
          HAL writes /sys/android_touch/doubletap2wake (qtipower tap_to_wake_node). -->
     <bool name="config_supportDoubleTapWake">true</bool>
 
+    <!-- PinnerService: the defaults are sized for phones with far more RAM; here they locked
+         69 MB (the launcher's whole odex and APK, and the WebView APK) that the kernel could
+         never give to cached apps, on 3 GB without zram. The home limit only covers the APK:
+         its odex/vdex are pinned up to the global quota (10 % of RAM = 283 MB), so cap that
+         instead. 1 % (~28 MB) with 4 MB of APK leaves ~24 MB for the launcher's compiled code.
+         WebView is left to the page cache (measured: WebView 0 = 69.4 -> 47.7 MB locked). -->
+    <integer name="config_pinnerHomePinBytes">4194304</integer>
+    <integer name="config_pinnerWebviewPinBytes">0</integer>
+    <integer name="config_pinnerMaxPinnedMemoryPercentage">1</integer>
+
 </resources>
