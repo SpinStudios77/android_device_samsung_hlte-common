@@ -72,6 +72,24 @@ PRODUCT_AAPT_PREF_CONFIG := xxhdpi
 PRODUCT_PACKAGES += \
     SamsungDoze
 
+# Compile the apps people open most completely. Without this they run interpreted from the day a
+# build is flashed until Android's nightly optimisation has seen them used for a while (measured:
+# calculator 1050 -> 830 ms, camera 1190 -> 1050 ms cold start). DocumentsUI is left out: compiled
+# completely it starts slower than from its usage profile (1010 / 760 ms).
+PRODUCT_DEXPREOPT_SPEED_APPS += \
+    Aperture \
+    Contacts \
+    DeskClock \
+    Dialer \
+    ExactCalculator \
+    Glimpse \
+    IntentResolver \
+    LatinIME \
+    LineageParts \
+    PackageInstaller \
+    Recorder \
+    messaging
+
 # Face unlock: LibreMobileOS software face unlock (front camera + TensorFlow Lite, open source).
 # The recognition runs in system_server, which loads libtensorflowlite_jni (face detector) and
 # libyifan_facenet_jni (face recognizer) from /system/lib.
