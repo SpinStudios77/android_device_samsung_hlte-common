@@ -30,6 +30,11 @@ import /vendor/etc/init/hw/init.qcom.usb.rc
 import /vendor/etc/init/hw/init.target.rc
 
 on early-init
+    # Apps have 3 GB of addresses here. The allocator mimalloc (games and other apps written in Rust) reserves them in
+    # blocks of 128 MB and more, and keeps them: Starling had 1624 MB for 330 MB of data and couldn't map its buffers
+    # any more. Without a reserve it gives everything back.
+    export MIMALLOC_ARENA_RESERVE 0
+
     setprop sys.boot_completed 0
 
     mount debugfs debugfs /sys/kernel/debug
