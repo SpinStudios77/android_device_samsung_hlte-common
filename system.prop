@@ -37,6 +37,9 @@ dalvik.vm.heapsize=384m
 dalvik.vm.heaptargetutilization=0.75
 dalvik.vm.heapminfree=2m
 dalvik.vm.heapmaxfree=8m
+# Address range for compiled code and its data, per process and once more for the zygote's. The
+# default is 64m, but even system_server uses only 2 MB after a day, and 32-bit apps need the space.
+dalvik.vm.jitmaxsize=32m
 
 # Don't load the heap profiler (Perfetto hprof, a developer tool) into every process. userdebug
 # builds do by default: 15 ms per app start, one more thread per process, and some apps crashed in
