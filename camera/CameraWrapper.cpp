@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -112,11 +113,37 @@ static struct hw_module_methods_t camera_module_methods = {
  * offers it as the standard "night" scene mode.
  */
 #define CAMERA_CMD_SET_LOW_LIGHT_SHOT 1264
+/*
+ * Samsung's low light detection (sendCommand 0x547, arg1 1 = on, 0 = off). With it the HAL reports for
+ * every preview picture whether a photo would need a long exposure. The report comes as preview
+ * metadata of LOW_LIGHT_REPORT_SIZE bytes, with the answer at LOW_LIGHT_REPORT_VALUE.
+ */
+#define CAMERA_CMD_SET_LOW_LIGHT_DETECTION 1351
+#define LOW_LIGHT_REPORT_SIZE 60
+#define LOW_LIGHT_REPORT_VALUE 5  /* index of an int32_t */
+#define LOW_LIGHT_DARK 1          /* a room in the evening and darker */
+#define LOW_LIGHT_DIM 3           /* a lit room; 0 is brighter, 2 means that the lamp is on */
+/*
+ * Steadier photos in dim light, like "smart stabilization" of Samsung's camera app. The exposure
+ * program SHOT_MODE_SMART, together with "anti-shake", takes 1/33 s at most instead of 1/17 s and a
+ * higher sensitivity for it, so a photo blurs half as much. The noise that comes with that is
+ * averaged away: if the low light detection says it's dark, a photo is made of several pictures,
+ * put on top of each other (hdr::NightMerger). They also collect more light together than one
+ * long exposure did. persist.vendor.camera.steady=0 turns it off.
+ */
+#define STEADY_PROP "persist.vendor.camera.steady"
+static const char KEY_SHOT_MODE[] = "shot-mode";
+static const char KEY_ANTI_SHAKE[] = "anti-shake";
+static const char SHOT_MODE_SMART[] = "10";
+static const char SHOT_MODE_NONE[] = "0";
+/* Pictures merged for one photo if it isn't quite dark; the HAL always takes NIGHT_FRAMES. */
+#define DIM_FRAMES 3
 static const char SCENE_MODE_HDR[] = "hdr";
 static const char SCENE_MODE_NIGHT[] = "night";
 
-/* Multi-frame still capture modes, chosen by the app through the scene mode. */
-enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT };
+/* Multi-frame still capture modes, chosen by the app through the scene mode; SHOT_STEADY by the wrapper, see STEADY_PROP. */
+enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT, SHOT_STEADY };
+static const char *const SHOT_NAME[] = { "Photo", "HDR", "Night", "Steady" };
 static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 
 /*
@@ -129,6 +156,9 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 /* Reference (0 EV) frame of the -2, 0, +2 EV bracket. */
 #define HDR_REF_FRAME 1
 #define NIGHT_FRAMES 5
+/* Apertures in hundredths, as in the EXIF of the HAL's photos. */
+#define BACK_F_NUMBER 220
+#define FRONT_F_NUMBER 245
 /* How long to wait for the next frame before merging what came. */
 #define SHOT_FRAME_WAIT_MS 4000
 
@@ -168,6 +198,9 @@ struct ShotCapture {
     int height = 0;
     int quality = 95;        /* jpeg-quality */
     int rotation = 0;        /* rotation (EXIF orientation) */
+    int camera = 0;          /* camera id */
+    camera_device_t *vendor = NULL;  /* the HAL's camera, it knows the exposure afterwards */
+    std::string settings;    /* parameters at that moment, for the EXIF */
     std::deque<hdr::Frame> frames;  /* kept frames the worker hasn't taken yet */
     std::thread worker;
 };
@@ -403,6 +436,8 @@ static std::string gAppPreview, gAppVideo;
 static std::string gAppParams;  /* everything the app set for the back camera */
 static bool gSteady = false;    /* the app wants the stabilizer, and it's possible */
 static bool gSteadyOn = false;  /* the running preview is set up for it, see send_parameters() */
+static bool gSmart = false;     /* photos get the exposure program for dim light, see STEADY_PROP */
+static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
 
 static char *camera_fixup_getparams(int id, const char *settings)
 {
@@ -590,6 +625,21 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         gShotMode[id] = want;
     }
 
+    /* The burst for steadier photos ends with the photo mode. */
+    if (id == 0 && gBurst && (isVideo || want != SHOT_NORMAL)) {
+        gBurst = false;
+        if (want != SHOT_NIGHT)
+            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 0, 0);
+    }
+    /* Not for videos and the modes above, and not if the app chooses the sensitivity itself. */
+    if (id == 0) {
+        const char *iso = params.get("iso");
+        gSmart = !isVideo && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
+                 property_get_bool(STEADY_PROP, true);
+        params.set(KEY_SHOT_MODE, gSmart ? SHOT_MODE_SMART : SHOT_MODE_NONE);
+        params.set(KEY_ANTI_SHAKE, gSmart ? "1" : "0");
+    }
+
     android::String8 strParams = params.flatten();
 
     if (fixed_set_params[id])
@@ -640,12 +690,14 @@ static bool shot_next_frame(hdr::Frame *f)
 }
 
 /*
- * Brief: the EXIF of a merged shot: the camera's make, this phone's model, the
- *        capture date and time, the orientation and a thumbnail.
- * Params: rotation - clockwise display rotation; captured - capture time.
+ * Brief: the EXIF of a merged shot, the same information as the HAL puts into a
+ *        regular photo: camera and phone, date and time, exposure, lens, orientation,
+ *        location (if the app gave one) and a thumbnail.
+ * Params: vendor - the HAL's camera; settings - the parameters of the shot; rotation -
+ *         clockwise display rotation; captured - capture time.
  * Returns: the EXIF values for hdr::encodeJpeg.
  */
-static hdr::ExifInfo shot_exif(int rotation, time_t captured)
+static hdr::ExifInfo shot_exif(camera_device_t *vendor, const std::string &settings, int rotation, time_t captured)
 {
     hdr::ExifInfo exif;
     exif.rotation = rotation;
@@ -657,6 +709,41 @@ static hdr::ExifInfo shot_exif(int rotation, time_t captured)
     char when[32];
     if (localtime_r(&captured, &local) && strftime(when, sizeof(when), "%Y:%m:%d %H:%M:%S", &local))
         exif.dateTime = when;
+
+    /* The HAL leaves the exposure of a burst in its parameters, for Samsung's app, which also wrote its own JPEG. */
+    if (vendor) {
+        if (char *now = vendor->ops->get_parameters(vendor)) {
+            CameraParameters params;
+            params.unflatten(android::String8(now));
+            vendor->ops->put_parameters(vendor, now);
+            exif.shutter = std::max(0, params.getInt("exif_exptime"));
+            exif.iso = std::max(0, params.getInt("exif_iso"));
+            exif.focalLength = std::max(0, params.getInt("focallength-value-numerator"));
+            exif.focalLength35 = std::max(0, params.getInt("focallength-35mm-value"));
+        }
+    }
+    CameraParameters params;
+    params.unflatten(android::String8(settings.c_str()));
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    exif.flash = flash && !strcmp(flash, CameraParameters::FLASH_MODE_TORCH);
+    const char *white = params.get(CameraParameters::KEY_WHITE_BALANCE);
+    exif.whiteBalance = white && strcmp(white, CameraParameters::WHITE_BALANCE_AUTO) ? 1 : 0;
+    const float step = params.getFloat(CameraParameters::KEY_EXPOSURE_COMPENSATION_STEP);
+    if (step > 0)
+        exif.exposureBias = (int)lround(params.getInt(CameraParameters::KEY_EXPOSURE_COMPENSATION) * step * 10);
+    const char *lat = params.get(CameraParameters::KEY_GPS_LATITUDE);
+    const char *lon = params.get(CameraParameters::KEY_GPS_LONGITUDE);
+    const char *alt = params.get(CameraParameters::KEY_GPS_ALTITUDE);
+    const char *time = params.get(CameraParameters::KEY_GPS_TIMESTAMP);
+    const char *method = params.get(CameraParameters::KEY_GPS_PROCESSING_METHOD);
+    if (lat && lon) {
+        exif.location = true;
+        exif.latitude = atof(lat);
+        exif.longitude = atof(lon);
+        exif.altitude = alt ? atof(alt) : 0;
+        exif.gpsTime = time ? atol(time) : 0;
+        exif.gpsMethod = method ? method : "";
+    }
     return exif;
 }
 
@@ -670,10 +757,15 @@ static hdr::ExifInfo shot_exif(int rotation, time_t captured)
 static void shot_worker()
 {
     ShotMode mode;
-    int expected, quality, rotation;
+    int expected, quality, rotation, camera;
+    camera_device_t *vendor;
+    std::string settings;
     {
         std::lock_guard<std::mutex> lock(gShot.lock);
         mode = gShot.mode;
+        vendor = gShot.vendor;
+        settings = gShot.settings;
+        camera = gShot.camera;
         expected = gShot.expected;
         quality = gShot.quality;
         rotation = gShot.rotation;
@@ -705,10 +797,12 @@ static void shot_worker()
               used > 2 ? dx[2] : 0, used > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2), ms(t2, t3),
               ms(t3, std::chrono::steady_clock::now()));
     } else {
+        auto arrived = t0;  /* of the last frame */
         hdr::NightMerger merger;
         hdr::Frame f;
         char shifts[64] = "";
         while (used < expected && shot_next_frame(&f)) {
+            arrived = std::chrono::steady_clock::now();
             if (used == 0) {
                 merger.start(std::move(f));
             } else {
@@ -721,9 +815,9 @@ static void shot_worker()
             used++;
         }
         if (used > 0)
-            merger.finish(&result, true);
-        ALOGI("Night: %d frames %dx%d, shifts%s, merged in %lld ms", used, result.width,
-              result.height, shifts, ms(t0, std::chrono::steady_clock::now()));
+            merger.finish(&result, mode == SHOT_NIGHT);
+        ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms", SHOT_NAME[mode], used,
+              result.width, result.height, shifts, ms(t0, arrived), ms(t0, std::chrono::steady_clock::now()));
     }
     {
         /* this capture is done: any frame still to come is dropped */
@@ -734,9 +828,11 @@ static void shot_worker()
 
     auto t3 = std::chrono::steady_clock::now();
     std::vector<uint8_t> jpeg;
-    bool ok = used > 0 && hdr::encodeJpeg(result, quality, shot_exif(rotation, captured), &jpeg);
+    hdr::ExifInfo exif = shot_exif(vendor, settings, rotation, captured);
+    exif.fNumber = camera == 0 ? BACK_F_NUMBER : FRONT_F_NUMBER;
+    bool ok = used > 0 && hdr::encodeJpeg(result, quality, exif, &jpeg);
     result = hdr::Frame();
-    ALOGI("%s: jpeg %lld ms, %zu bytes, total %lld ms", mode == SHOT_HDR ? "HDR" : "Night",
+    ALOGI("%s: jpeg %lld ms, %zu bytes, total %lld ms", SHOT_NAME[mode],
           ms(t3, std::chrono::steady_clock::now()), jpeg.size(),
           ms(t0, std::chrono::steady_clock::now()));
     if (!ok || jpeg.empty()) {
@@ -760,12 +856,14 @@ static void shot_worker()
 /*
  * Brief: prepare a multi-frame capture before takePicture: the frames that
  *        follow are kept for merging instead of going to the app.
- * Params: id - camera id (its last parameters give size, quality, rotation);
- *         mode - SHOT_HDR or SHOT_NIGHT.
+ * Params: device - camera (its last parameters give size, quality, rotation);
+ *         mode - SHOT_HDR, SHOT_NIGHT or SHOT_STEADY; frames - how many to merge (the
+ *         HAL may send more).
  * Returns: nothing.
  */
-static void shot_arm(int id, ShotMode mode)
+static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
 {
+    const int id = CAMERA_ID(device);
     shot_join_worker();
     CameraParameters params;
     if (fixed_set_params && fixed_set_params[id])
@@ -777,9 +875,12 @@ static void shot_arm(int id, ShotMode mode)
 
     std::lock_guard<std::mutex> lock(gShot.lock);
     gShot.mode = mode;
-    gShot.expected = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
+    gShot.camera = id;
+    gShot.vendor = ((wrapper_camera_device_t *)device)->vendor;
+    gShot.settings = fixed_set_params && fixed_set_params[id] ? fixed_set_params[id] : "";
+    gShot.expected = frames;
     gShot.armed = true;
-    gShot.owed = gShot.expected;
+    gShot.owed = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     gShot.received = 0;
     gShot.frames.clear();
     gShot.width = width;
@@ -787,7 +888,7 @@ static void shot_arm(int id, ShotMode mode)
     gShot.quality = quality > 0 ? quality : 95;
     gShot.rotation = rotation > 0 ? rotation : 0;
     ALOGI("%s: capture armed, %d frames, %dx%d, quality %d, rotation %d",
-          mode == SHOT_HDR ? "HDR" : "Night", gShot.expected, width, height,
+          SHOT_NAME[mode], gShot.expected, width, height,
           gShot.quality, gShot.rotation);
 }
 
@@ -968,14 +1069,114 @@ int camera_set_preview_window(struct camera_device * device,
     return VENDOR_CALL(device, set_preview_window, window);
 }
 
+static std::atomic<int> gLowLight{0};       /* the last report of the low light detection */
+static std::atomic<bool> gDetecting{false}; /* the detection is on */
+static bool gAppMetadata = false;           /* the app asked for preview metadata (faces) itself */
+
+/*
+ * Restarting the preview while the app waits for one of its calls. The camera service holds a lock
+ * during such a call, the HAL waits for its callback threads when it stops the preview, and a callback
+ * may be waiting for that lock: nobody would ever go on. So for that time callbacks end in the
+ * wrapper. What gets lost is a preview picture or two and "the focus is moving".
+ */
+static std::atomic<bool> gQuiet{false};
+static std::atomic<int> gCallbacks{0};  /* callbacks that are with the camera service right now */
+
+/* One callback of the HAL. */
+class Callback {
+  public:
+    /** Enter, unless callbacks shall end here. */
+    Callback() {
+        gCallbacks++;
+        mGo = !gQuiet;
+        if (!mGo)
+            gCallbacks--;
+    }
+    /** Leave. */
+    ~Callback() {
+        if (mGo)
+            gCallbacks--;
+    }
+    /** @return whether to call the camera service */
+    explicit operator bool() const { return mGo; }
+
+  private:
+    bool mGo;
+};
+
+/* As long as one exists, no callback is with the camera service, if ok() says so. */
+class Quiet {
+  public:
+    /** Keep callbacks away from the camera service, and wait a moment for one that is there. */
+    Quiet() {
+        gQuiet = true;
+        for (int i = 0; i < 20 && gCallbacks > 0; i++)
+            usleep(1000);
+        mOk = gCallbacks == 0;
+    }
+    /** Let them through again. */
+    ~Quiet() { gQuiet = false; }
+    /** @return false if one is still there. It waits for the call we are in, so the preview must go on. */
+    bool ok() const { return mOk; }
+
+  private:
+    bool mOk;
+};
+
 void camera_notify_cb(int32_t msg_type, int32_t ext1, int32_t ext2, void __attribute__((unused)) *user) {
+    Callback callback;
+    if (!callback)
+        return;
     gUserNotifyCb(msg_type, ext1, ext2, gUserCameraDevice);
+}
+
+
+/**
+ * Take a report of the low light detection out of the preview metadata.
+ * @param data the callback's memory
+ * @return true if it was one, the app doesn't get it then
+ */
+static bool low_light_report(const camera_memory_t *data)
+{
+    if (!data || !data->data || data->size != LOW_LIGHT_REPORT_SIZE)
+        return false;
+    const int32_t *v = (const int32_t *)data->data;
+    if (v[0] != 0)  /* faces */
+        return false;
+    const int value = v[LOW_LIGHT_REPORT_VALUE];
+    if (gLowLight.exchange(value) != value)
+        ALOGI("low light detection: %d", value);
+    return true;
+}
+
+/**
+ * Switch the low light detection on while the back camera shows a preview for photos.
+ * @param device camera
+ * @param on on or off
+ */
+static void detect_low_light(struct camera_device *device, bool on)
+{
+    if (CAMERA_ID(device) != 0 || on == gDetecting)
+        return;
+    gDetecting = on;
+    if (!on)
+        gLowLight = 0;
+    VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_DETECTION, on, 0);
+    if (on)
+        VENDOR_CALL(device, enable_msg_type, CAMERA_MSG_PREVIEW_METADATA);
+    else if (!gAppMetadata)
+        VENDOR_CALL(device, disable_msg_type, CAMERA_MSG_PREVIEW_METADATA);
 }
 
 void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
         camera_frame_metadata_t *metadata, void __attribute__((unused)) *user) {
     /* HDR / night burst frames go to the merge, regular photos to the noise reduction. */
     if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && (shot_take_frame(data) || photo_nr_take(data)))
+        return;
+    if ((msg_type & CAMERA_MSG_PREVIEW_METADATA) && low_light_report(data))
+        return;
+    Callback callback;
+    if (!callback)
         return;
     gUserDataCb(msg_type, data, index, metadata, gUserCameraDevice);
 }
@@ -1061,11 +1262,14 @@ void camera_enable_msg_type(struct camera_device * device, int32_t msg_type)
     if(!device)
         return;
 
+    if (msg_type & CAMERA_MSG_PREVIEW_METADATA)
+        gAppMetadata = true;
     VENDOR_CALL(device, enable_msg_type, msg_type);
     if (CAMERA_ID(device) == 0 && (msg_type & CAMERA_MSG_PREVIEW_FRAME) && !gAppPreview.empty() &&
             !VENDOR_CALL(device, recording_enabled)) {
         /* The app wants to see the pictures, so they must have the size it chose. */
         const std::string settings = gAppParams;
+        Quiet quiet;
         camera_set_parameters(device, settings.c_str());
     }
 }
@@ -1078,6 +1282,11 @@ void camera_disable_msg_type(struct camera_device * device, int32_t msg_type)
     if(!device)
         return;
 
+    if (msg_type & CAMERA_MSG_PREVIEW_METADATA) {
+        gAppMetadata = false;
+        if (gDetecting)  /* the wrapper still needs it */
+            msg_type &= ~CAMERA_MSG_PREVIEW_METADATA;
+    }
     VENDOR_CALL(device, disable_msg_type, msg_type);
 }
 
@@ -1113,6 +1322,28 @@ static int send_parameters(struct camera_device *device, const char *settings, b
     return VENDOR_CALL(device, set_parameters, params.flatten().c_str());
 }
 
+/**
+ * Let the HAL take several pictures for the next photo, or one again, see STEADY_PROP. It restarts
+ * the preview for that.
+ * @param device the back camera
+ * @param on several pictures
+ * @return what it does now; not always what was wanted, see Quiet
+ */
+static bool set_burst(struct camera_device *device, bool on)
+{
+    if (on == gBurst)
+        return on;
+    Quiet quiet;
+    if (!quiet.ok())
+        return gBurst;
+    gBurst = on;
+    VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, on, 0);
+    /* The HAL works out the number of pictures while it applies parameters. */
+    if (fixed_set_params && fixed_set_params[0])
+        send_parameters(device, fixed_set_params[0], false);
+    return on;
+}
+
 int camera_start_preview(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -1124,10 +1355,12 @@ int camera_start_preview(struct camera_device * device)
     if (CAMERA_ID(device) != 0)
         return VENDOR_CALL(device, start_preview);
 
+    set_burst(device, false);
     if (gSteady)
         send_parameters(device, fixed_set_params[0], true);
     int rv = VENDOR_CALL(device, start_preview);
     gSteadyOn = gSteady && rv == 0;
+    detect_low_light(device, rv == 0 && gSmart);
     if (gSteadyOn)
         send_parameters(device, fixed_set_params[0], false);
     return rv;
@@ -1239,6 +1472,26 @@ int camera_cancel_auto_focus(struct camera_device * device)
     return VENDOR_CALL(device, cancel_auto_focus);
 }
 
+/**
+ * Whether the photo about to be taken should be made of several pictures: it's dark, and the app
+ * doesn't want the flash.
+ * @param frames receives how many
+ * @return true if so
+ */
+static bool steady_wanted(int *frames)
+{
+    const int light = gLowLight;
+    if (!gSmart || (light != LOW_LIGHT_DARK && light != LOW_LIGHT_DIM) || !fixed_set_params || !fixed_set_params[0])
+        return false;
+    CameraParameters params;
+    params.unflatten(android::String8(fixed_set_params[0]));
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    if (flash && strcmp(flash, CameraParameters::FLASH_MODE_OFF))
+        return false;
+    *frames = light == LOW_LIGHT_DARK ? NIGHT_FRAMES : DIM_FRAMES;
+    return true;
+}
+
 int camera_take_picture(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -1249,13 +1502,24 @@ int camera_take_picture(struct camera_device * device)
 
     int id = CAMERA_ID(device);
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
+    int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
+    if (id == 0 && mode == SHOT_NORMAL) {
+        /*
+         * The preview goes on after a photo, and the HAL stays set up for bursts. Changing that takes a
+         * third of a second, so it's only done when the light has changed.
+         */
+        if (set_burst(device, steady_wanted(&frames)))
+            mode = SHOT_STEADY;
+    }
     if (mode != SHOT_NORMAL)
-        shot_arm(id, mode);
+        shot_arm(device, mode, frames);
     else
         photo_nr_arm(id);
     int ret = VENDOR_CALL(device, take_picture);
     if (mode != SHOT_NORMAL && ret)
         shot_disarm();
+    if (mode == SHOT_STEADY && ret)
+        set_burst(device, false);
     if (mode == SHOT_NORMAL && ret) {
         std::lock_guard<std::mutex> lock(gPhotoNr.lock);
         gPhotoNr.pending = false;
@@ -1284,10 +1548,17 @@ int camera_set_parameters(struct camera_device * device, const char *params)
 
     const char *tmp = camera_fixup_setparams(device, params);
     if (CAMERA_ID(device) != 0 || gSteady == gSteadyOn || !VENDOR_CALL(device, preview_enabled) ||
-            VENDOR_CALL(device, recording_enabled))
-        return send_parameters(device, tmp, false);
+            VENDOR_CALL(device, recording_enabled)) {
+        int ret = send_parameters(device, tmp, false);
+        if (CAMERA_ID(device) == 0 && gSmart != gDetecting && VENDOR_CALL(device, preview_enabled))
+            detect_low_light(device, gSmart);
+        return ret;
+    }
 
-    /* The stabilizer comes and goes with a new start of the preview. */
+    /* The stabilizer comes and goes with a new start of the preview; if that can't be now, with the next one. */
+    Quiet quiet;
+    if (!quiet.ok())
+        return send_parameters(device, tmp, false);
     VENDOR_CALL(device, stop_preview);
     gSteadyOn = false;
     int ret = send_parameters(device, tmp, true);
@@ -1479,13 +1750,29 @@ static int camera_device_open(const hw_module_t* module, const char* name,
                 CAMERA_CMD_SET_SAMSUNG_CAMERA, 1, 0);
         ALOGI("%s: CAMERA_CMD_SET_SAMSUNG_CAMERA: %d", __FUNCTION__, rv);
         rv = 0;
+        /*
+         * mm-qcamera-daemon keeps the exposure limit of videos (1/30 s) after a recording, and the HAL
+         * only tells it about changes, so photos would stay at half the light until the next restart
+         * of the phone. "Recording" on and off again resets it.
+         */
+        if (char *settings = camera_device->vendor->ops->get_parameters(camera_device->vendor)) {
+            CameraParameters params;
+            params.unflatten(android::String8(settings));
+            camera_device->vendor->ops->put_parameters(camera_device->vendor, settings);
+            for (const char *hint : { CameraParameters::TRUE, CameraParameters::FALSE }) {
+                params.set(CameraParameters::KEY_RECORDING_HINT, hint);
+                camera_device->vendor->ops->set_parameters(camera_device->vendor, params.flatten().c_str());
+            }
+        }
         /* A freshly opened HAL starts with the HDR / low-light shot modes off. */
         if (cameraid < 2)
             gShotMode[cameraid] = SHOT_NORMAL;
         if (cameraid == 0) {
             gAppPreview.clear();
             gAppVideo.clear();
-            gSteady = gSteadyOn = false;
+            gSteady = gSteadyOn = gSmart = gBurst = gAppMetadata = false;
+            gDetecting = false;
+            gLowLight = 0;
         }
 
         camera_ops = (camera_device_ops_t*)malloc(sizeof(*camera_ops));
