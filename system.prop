@@ -93,3 +93,13 @@ wifi.interface=wlan0
 ro.kernel.ebpf.supported=false
 # S Pen: show the hover spot under a hovering pen (AOSP default is no icon)
 ro.input.stylus_hover_spot=true
+
+# Camera: the stock programs write more than 1000 lines per second into the log, all of them as
+# errors. That took 8 % of a CPU core while the camera started.
+log.tag.AF_PORT=S
+log.tag.librnrgpu=S
+log.tag.mm-camera=S
+log.tag.mm-camera-img=S
+log.tag.mm-camera-intf=S
+log.tag.mm-camera-sensor=S
+log.tag.QCamera2HWI=W
