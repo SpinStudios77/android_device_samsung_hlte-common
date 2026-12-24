@@ -128,6 +128,24 @@
          The user is forbidden from setting the brightness below this level. -->
     <integer name="config_screenBrightnessSettingMinimum">10</integer>
 
+    <!-- Brightness levels (1 to 255) at evenly spaced positions of the brightness slider. The panel
+         has 62 steps from 5 to 350 cd/m2; these are the levels where they begin, from the table
+         samsung,panel-candella-mapping-table-350 in the kernel's device tree. Levels 1 to 5 all
+         are the lowest step: with the usual curve the first quarter of the slider did nothing. -->
+    <integer-array name="config_screenBrightnessSliderLevels">
+        <item>5</item><item>6</item><item>7</item><item>8</item><item>9</item><item>10</item>
+        <item>11</item><item>12</item><item>13</item><item>14</item><item>15</item><item>16</item>
+        <item>17</item><item>19</item><item>20</item><item>21</item><item>22</item><item>24</item>
+        <item>25</item><item>27</item><item>29</item><item>30</item><item>32</item><item>33</item>
+        <item>37</item><item>39</item><item>41</item><item>44</item><item>47</item><item>50</item>
+        <item>53</item><item>56</item><item>60</item><item>64</item><item>68</item><item>72</item>
+        <item>77</item><item>82</item><item>87</item><item>93</item><item>98</item><item>105</item>
+        <item>111</item><item>119</item><item>126</item><item>134</item><item>143</item><item>150</item>
+        <item>162</item><item>172</item><item>182</item><item>194</item><item>206</item><item>219</item>
+        <item>230</item><item>238</item><item>242</item><item>245</item><item>248</item><item>250</item>
+        <item>252</item><item>255</item>
+    </integer-array>
+
     <!-- XXXXX NOTE THE FOLLOWING RESOURCES USE THE WRONG NAMING CONVENTION.
          Please don't copy them, copy anything else. -->
 
