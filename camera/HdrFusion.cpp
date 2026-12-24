@@ -38,11 +38,11 @@ using namespace kernels;
 
 namespace {
 
-/* Weight maps are computed on blocks of LOW x LOW pixels, then blurred. */
+/*
+ * Weight maps are computed on blocks of LOW x LOW pixels, then blurred. kernels::Distance and
+ * blockRow() count on 8.
+ */
 const int LOW = 8;
-/* Fixed-point scale of the normalised weights (they sum to WSCALE). */
-const int WSHIFT = 12;
-const int WSCALE = 1 << WSHIFT;
 /* Largest alignment shift searched, in full-resolution pixels (each way). */
 const int MAX_SHIFT = 128;
 /*
@@ -838,6 +838,34 @@ void denoiseLuma(Frame *img, double strength) {
         addUpsampled(img->y.data(), w, h, s1 > 0 ? f1 : m1, l1, img->y.data());
 }
 
+namespace {
+
+/*
+ * Brief: brightness of each LOW x LOW block of a picture, the mean of 16 of its pixels.
+ * Params: y - luma plane; w/h - its size; guide - receives the blocks.
+ * Returns: nothing.
+ */
+void blockLuma(const uint8_t *y, int w, int h, Buffer<uint8_t> *guide) {
+    const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
+    guide->resize((size_t)lw * lh);
+    parallelFor(lh, [&](int b0, int b1) {
+        for (int by = b0; by < b1; by++) {
+            const uint8_t *row[4];
+            for (int k = 0; k < 4; k++)
+                row[k] = y + (size_t)std::min(by * LOW + 2 * k + 1, h - 1) * w;
+            uint8_t *d = &(*guide)[(size_t)by * lw];
+            for (int bx = blockRow(row, w / LOW, d); bx < lw; bx++) {
+                int sum = 0;
+                for (int k = 0; k < 16; k++)
+                    sum += row[k >> 2][std::min(bx * LOW + 2 * (k & 3) + 1, w - 1)];
+                d[bx] = (uint8_t)(sum / 16);
+            }
+        }
+    });
+}
+
+}  // namespace
+
 void nightToneMap(Frame *img, double lift) {
     const int w = img->width, h = img->height;
     const int cw = w / 2, ch = h / 2;
@@ -846,22 +874,8 @@ void nightToneMap(Frame *img, double lift) {
     if (lw < 8 || cw < 8)
         return;
 
-    /* Block luma (mean of 16 samples of each LOW x LOW block), as in fuse(). */
-    const uint8_t *Y = img->y.data();
-    Buffer<uint8_t> guide(ln);
-    parallelFor(lh, [&](int b0, int b1) {
-        for (int by = b0; by < b1; by++) {
-            for (int bx = 0; bx < lw; bx++) {
-                int sum = 0;
-                for (int k = 0; k < 16; k++) {
-                    int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
-                    int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
-                    sum += Y[(size_t)py * w + px];
-                }
-                guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
-            }
-        }
-    });
+    Buffer<uint8_t> guide;
+    blockLuma(img->y.data(), w, h, &guide);
 
     /*
      * Surroundings of each block: its luma smoothed edge-aware (cross-bilateral,
@@ -870,10 +884,7 @@ void nightToneMap(Frame *img, double lift) {
      * with a lit rim). Several passes widen the area.
      */
     const int r = 7, taps = 2 * r + 1;
-    uint8_t near[2 * 7 + 1];
-    for (int k = -r; k <= r; k++)
-        near[k + r] = (uint8_t)lround(255.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))));
-    const Range8 range(RANGE_SIGMA);
+    const NearTable near(r / 2.0, RANGE_SIGMA, r);
     Buffer<uint8_t> base(guide), tmp(ln);
     for (int pass = 0; pass < 2 * NIGHT_BASE_PASSES; pass++) {
         /* even passes: rows, from base into tmp; odd passes: columns, back into base */
@@ -894,7 +905,7 @@ void nightToneMap(Frame *img, double lift) {
                     g[k] = cols ? &guide[row] : pad.data() + k;
                     s[k] = cols ? &src[row] : pad.data() + n + k;
                 }
-                bilateralNear(g, s, near, taps, range, lw, &dst[(size_t)y * lw]);
+                bilateralNear(g, s, near, r, lw, &dst[(size_t)y * lw]);
             }
         });
     }
@@ -907,37 +918,28 @@ void nightToneMap(Frame *img, double lift) {
      * surroundings b (0..1) is 1 + lift * (1 - b)^3.
      */
     const ShadowGain gain(std::min(lift, NIGHT_MAX_GAIN - 1.0), NIGHT_CHROMA_MAX);
+    uint8_t range[64];  /* how much a block counts by its luma (0..255) */
+    for (int d = 0; d < 64; d++)
+        range[d] = (uint8_t)lround(255 * rangeWeight(d, RANGE_SIGMA));
     parallelFor(ch, [&](int c0, int c1) {
         /* The four nearest blocks' luma and surroundings, for every chroma sample of a row. */
-        Buffer<uint8_t> nodes(8 * (size_t)cw), across(cw), luma(cw);
+        Buffer<uint8_t> nodes(8 * (size_t)cw), luma(cw);
         uint8_t *node[8];
         for (int k = 0; k < 8; k++)
             node[k] = nodes.data() + (size_t)k * cw;
-        for (int cx = 0; cx < cw; cx++) {
-            const int fx = ((2 * cx + 1) * 256) / LOW - 128;  /* block-grid column, x256 */
-            across[cx] = (uint8_t)(fx < 0 ? 0 : (fx & 255));
-        }
         int have = -1;  /* the block rows node[] was filled for */
         for (int cy = c0; cy < c1; cy++) {
-            const int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
-            const int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
-            const int ty = fy < 0 ? 0 : (fy & 255);
-            if (by0 != have) {
-                have = by0;
+            const int by0 = Distance::before(cy, lh), by1 = Distance::after(cy, lh);
+            if (by0 + by1 != have) {
+                have = by0 + by1;
                 const uint8_t *from[4] = { &guide[(size_t)by0 * lw], &guide[(size_t)by1 * lw],
                                            &base[(size_t)by0 * lw], &base[(size_t)by1 * lw] };
-                for (int cx = 0; cx < cw; cx++) {
-                    const int bx0 = clampi((((2 * cx + 1) * 256) / LOW - 128) >> 8, 0, lw - 1);
-                    const int bx1 = std::min(bx0 + 1, lw - 1);
-                    for (int k = 0; k < 4; k++) {
-                        node[2 * k][cx] = from[k][bx0];
-                        node[2 * k + 1][cx] = from[k][bx1];
-                    }
-                }
+                for (int k = 0; k < 4; k++)
+                    spreadRow(from[k], lw, node[2 * k], node[2 * k + 1], cw);
             }
             uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
             halveRows(y0, y0 + w, luma.data(), cw);
-            brightenRow(luma.data(), node, across.data(), (uint8_t)ty, range, gain, cw, y0, y0 + w,
+            brightenRow(luma.data(), node, Distance(cy), range, gain, cw, y0, y0 + w,
                         &img->u[(size_t)cy * cw], &img->v[(size_t)cy * cw]);
         }
     });
@@ -1036,14 +1038,14 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
     const int cw = w / 2, ch = h / 2;
     out->width = w;
     out->height = h;
-    out->y.assign((size_t)w * h, 0);
-    out->u.assign((size_t)cw * ch, 0);
-    out->v.assign((size_t)cw * ch, 0);
-    if (count != 3) {
+    if (count != 3 || cw < 16) {
         /* Not a full bracket: keep the first frame as it is. */
         *out = frames[0];
         return;
     }
+    out->y.resize((size_t)w * h);
+    out->u.resize((size_t)cw * ch);
+    out->v.resize((size_t)cw * ch);
 
     /*
      * Reference-guided weights, from the 0 EV frame's luma (index 1): the
@@ -1059,42 +1061,27 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
         t = t < 0 ? 0 : (t > 1 ? 1 : t);
         return t * t * (3 - 2 * t);
     };
-    int wRef[256], wUnder[256], wOver[256];
+    uint8_t raw[3][256];  /* -2 EV, reference, +2 EV; twice the reference's usual weight is 255 */
     for (int v = 0; v < 256; v++) {
-        double l = v / 255.0;
-        wRef[v] = (int)(1024 * (1.0 - 0.9 * smooth(0.88, 0.99, l)));
-        wUnder[v] = (int)(2048 * smooth(0.70, 0.98, l));
-        wOver[v] = (int)(1536 * smooth(0.30, 0.02, l));
+        const double l = v / 255.0;
+        raw[0][v] = (uint8_t)lround(255 * smooth(0.70, 0.98, l));
+        raw[1][v] = (uint8_t)lround(127.5 * (1.0 - 0.9 * smooth(0.88, 0.99, l)));
+        raw[2][v] = (uint8_t)lround(191 * smooth(0.30, 0.02, l));
     }
 
-    /* Low-resolution guide: mean reference luma of each LOW x LOW block (16 samples). */
+    /* Low-resolution guide: mean reference luma of each LOW x LOW block. */
     const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
     const size_t ln = (size_t)lw * lh;
-    const uint8_t *Y = frames[1].y.data();
-    std::vector<uint8_t> guide(ln);
-    for (int by = 0; by < lh; by++) {
-        for (int bx = 0; bx < lw; bx++) {
-            int sum = 0;
-            for (int k = 0; k < 16; k++) {
-                int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
-                int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
-                sum += Y[(size_t)py * w + px];
-            }
-            guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
-        }
-    }
-
-    /* Range weight (0..256) of a luma difference: whether two areas belong together. */
-    int rangeLut[256];
-    for (int d = 0; d < 256; d++)
-        rangeLut[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * RANGE_SIGMA * RANGE_SIGMA)) + 0.5);
+    Buffer<uint8_t> guide;
+    blockLuma(frames[1].y.data(), w, h, &guide);
 
     /* Raw weights of each block, from its luma. */
-    std::vector<std::vector<int32_t>> wmap(count, std::vector<int32_t>(ln));
-    for (size_t j = 0; j < ln; j++) {
-        wmap[0][j] = wUnder[guide[j]];
-        wmap[1][j] = wRef[guide[j]];
-        wmap[2][j] = wOver[guide[j]];
+    Buffer<uint8_t> wmap[3], tmp[3];
+    for (int i = 0; i < 3; i++) {
+        wmap[i].resize(ln);
+        tmp[i].resize(ln);
+        for (size_t j = 0; j < ln; j++)
+            wmap[i][j] = raw[i][guide[j]];
     }
 
     /*
@@ -1103,60 +1090,56 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
      * seams, but nothing crosses a strong edge. A plain blur let the shadow lift of
      * dark objects (monitor bezel, lamp shade) glow onto the wall around them.
      */
-    const int r = clampi(lw / 100, 2, 7);
-    std::vector<int> spatial(2 * r + 1);
-    for (int k = -r; k <= r; k++)
-        spatial[k + r] = (int)(256.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))) + 0.5);
-    std::vector<std::vector<int32_t>> tmp(count, std::vector<int32_t>(ln));
+    const int r = clampi(lw / 100, 2, 7), taps = 2 * r + 1;
+    const NearTable near(r / 2.0, RANGE_SIGMA, r);
     for (int pass = 0; pass < 2; pass++) {
         /* pass 0: rows, from wmap into tmp; pass 1: columns, from tmp back into wmap */
-        std::vector<std::vector<int32_t>> &src = pass ? tmp : wmap;
-        std::vector<std::vector<int32_t>> &dst = pass ? wmap : tmp;
-        for (int y = 0; y < lh; y++) {
-            for (int x = 0; x < lw; x++) {
-                size_t j = (size_t)y * lw + x;
-                int g0 = guide[j];
-                /* 32-bit: taps <= 256*256, weights <= 2048, 2r+1 taps: fits for r <= 7 */
-                int32_t norm = 0, acc[3] = {0, 0, 0};
-                for (int k = -r; k <= r; k++) {
-                    int xx = pass ? x : clampi(x + k, 0, lw - 1);
-                    int yy = pass ? clampi(y + k, 0, lh - 1) : y;
-                    size_t jj = (size_t)yy * lw + xx;
-                    int32_t wk = (spatial[k + r] * rangeLut[abs(g0 - guide[jj])]) >> 4;
-                    norm += wk;
-                    for (int i = 0; i < count; i++)
-                        acc[i] += wk * src[i][jj];
+        const bool cols = pass == 1;
+        parallelFor(lh, [&](int y0, int y1) {
+            const int n = lw + 2 * r;
+            Buffer<uint8_t> pad(2 * (size_t)n);
+            const uint8_t *g[2 * 7 + 1], *s[2 * 7 + 1];
+            for (int y = y0; y < y1; y++) {
+                if (!cols)
+                    padRow(&guide[(size_t)y * lw], lw, r, pad.data());
+                for (int i = 0; i < 3; i++) {
+                    if (!cols)
+                        padRow(&wmap[i][(size_t)y * lw], lw, r, pad.data() + n);
+                    for (int k = 0; k < taps; k++) {
+                        const size_t row = (size_t)clampi(y + k - r, 0, lh - 1) * lw;
+                        g[k] = cols ? &guide[row] : pad.data() + k;
+                        s[k] = cols ? &tmp[i][row] : pad.data() + n + k;
+                    }
+                    bilateralNear(g, s, near, r, lw, &(cols ? wmap : tmp)[i][(size_t)y * lw]);
                 }
-                for (int i = 0; i < count; i++)
-                    dst[i][j] = norm > 0 ? acc[i] / norm : src[i][j];
             }
-        }
+        });
     }
 
-    /* Normalise: the weights of one block sum to WSCALE. */
+    /* Normalise: the three weights sum to 255, the reference gets what the others leave. */
+    auto share = [](int part, int other1, int other2) {
+        const int sum = std::max(1, part + other1 + other2);
+        return (uint8_t)((255 * part + sum / 2) / sum);
+    };
     for (size_t j = 0; j < ln; j++) {
-        int64_t sum = 0;
-        for (int i = 0; i < count; i++)
-            sum += wmap[i][j];
-        if (sum <= 0)
-            sum = 1;
-        int64_t used = 0;
-        for (int i = 1; i < count; i++) {
-            wmap[i][j] = (int32_t)(wmap[i][j] * (int64_t)WSCALE / sum);
-            used += wmap[i][j];
-        }
-        wmap[0][j] = (int32_t)(WSCALE - used);
+        const int a = wmap[0][j], b = wmap[1][j], d = wmap[2][j];
+        wmap[0][j] = share(a, b, d);
+        wmap[2][j] = share(d, a, b);
     }
 
     /*
      * One brightness scale: each frame's luma as reference-equivalent luma
      * (x16, see learnResponse); the reference maps to itself.
      */
-    int32_t eFrame[3][256];
-    learnResponse(frames[0], dx[0], dy[0], frames[1], 4.0, eFrame[0]);
-    for (int v = 0; v < 256; v++)
-        eFrame[1][v] = 16 * v;
-    learnResponse(frames[2], dx[2], dy[2], frames[1], 0.25, eFrame[2]);
+    uint16_t eFrame[2][256];  /* of the -2 EV and of the +2 EV frame */
+    parallelFor(2, [&](int first, int last) {
+        for (int i = first; i < last; i++) {
+            int32_t learned[256];
+            learnResponse(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : 4.0, learned);
+            for (int v = 0; v < 256; v++)
+                eFrame[i][v] = (uint16_t)std::min(learned[v], 65535);
+        }
+    }, 1);
 
     /*
      * Highlight curve, from reference-equivalent luma to output luma: linear
@@ -1165,18 +1148,17 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
      * the reference's white lands near luma 224, twice as bright near 240,
      * four times near 248, so the -2 EV frame's highlight detail keeps room.
      */
-    const int32_t emax = std::max(eFrame[0][255], 16 * 255);
-    std::vector<uint8_t> tone((size_t)emax + 1);
-    for (int32_t e = 0; e <= emax; e++) {
-        const double lin = pow(e / (16.0 * 255.0), 2.2);
-        const double x = (lin - HDR_KNEE) / (1.0 - HDR_KNEE);
-        const double t = lin <= HDR_KNEE ? lin : HDR_KNEE + (1.0 - HDR_KNEE) * x / (1.0 + x);
-        tone[e] = (uint8_t)clampi((int)lround(255.0 * pow(t, 1.0 / 2.2)), 0, 255);
-    }
-    /* Chroma is carried as a share of each frame's own luma (Q12 reciprocals). */
-    int32_t recip[256];
-    for (int g = 0; g < 256; g++)
-        recip[g] = 4096 / std::max(g, 8);
+    const int emax = std::max({ (int)eFrame[0][255], (int)eFrame[1][255], 16 * 255 });
+    const int knee = (int)(16 * 255 * pow(HDR_KNEE, 1 / 2.2));
+    Buffer<uint8_t> tone((size_t)emax + 1);
+    parallelFor(emax + 1, [&](int first, int last) {
+        for (int e = first; e < last; e++) {
+            const double lin = pow(e / (16.0 * 255.0), 2.2);
+            const double x = (lin - HDR_KNEE) / (1.0 - HDR_KNEE);
+            const double t = lin <= HDR_KNEE ? lin : HDR_KNEE + (1.0 - HDR_KNEE) * x / (1.0 + x);
+            tone[e] = (uint8_t)clampi((int)lround(255.0 * pow(t, 1.0 / 2.2)), 0, 255);
+        }
+    }, 1024);
 
     /*
      * Blend, 2x2 pixels (one chroma sample) at a time, with joint bilateral
@@ -1184,88 +1166,72 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
      * bilinear distance and by how close its luma is to these pixels' own
      * reference luma. At an edge, pixels follow the blocks on their own side.
      */
+    uint8_t range[256];  /* how much a block counts by its luma: a Gaussian, 0..255 */
+    for (int d = 0; d < 256; d++)
+        range[d] = (uint8_t)lround(255 * exp(-0.5 * d * d / (RANGE_SIGMA * RANGE_SIGMA)));
     parallelFor(ch, [&](int c0, int c1) {
+        /*
+         * Per chroma sample of a row: the four nearest blocks' luma, their weights of the -2 EV and
+         * their weights of the +2 EV frame.
+         */
+        Buffer<uint8_t> nodes(12 * (size_t)cw), moved(2 * 6 * (size_t)cw), means(4 * (size_t)cw);
+        Buffer<uint16_t> levels(8 * 2 * (size_t)cw);
+        Buffer<float> shares(2 * (size_t)cw);
+        uint8_t *node[12], *row[6], *mean[4];
+        uint16_t *level[8];
+        for (int k = 0; k < 12; k++)
+            node[k] = nodes.data() + (size_t)k * cw;
+        for (int k = 0; k < 6; k++)
+            row[k] = moved.data() + (size_t)k * w;  /* a luma row, or the two chroma rows of a frame */
+        for (int k = 0; k < 4; k++)
+            mean[k] = means.data() + (size_t)k * cw;
+        for (int k = 0; k < 8; k++)
+            level[k] = levels.data() + (size_t)k * w;
+        int have = -1;  /* the block rows node[] was filled for */
         for (int cy = c0; cy < c1; cy++) {
-            int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
-            int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
-            int ty = fy < 0 ? 0 : (fy & 255);
-            const uint8_t *yr0[3], *yr1[3], *ru[3], *rv[3];
-            for (int i = 0; i < count; i++) {
-                yr0[i] = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
-                yr1[i] = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
-                size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
-                ru[i] = &frames[i].u[crow];
-                rv[i] = &frames[i].v[crow];
+            const int by0 = Distance::before(cy, lh), by1 = Distance::after(cy, lh);
+            if (by0 + by1 != have) {
+                have = by0 + by1;
+                for (int k = 0; k < 6; k++) {
+                    const Buffer<uint8_t> &map = k < 2 ? guide : wmap[k < 4 ? 0 : 2];
+                    spreadRow(&map[(size_t)(k & 1 ? by1 : by0) * lw], lw, node[2 * k], node[2 * k + 1], cw);
+                }
             }
-            uint8_t *o0 = &out->y[(size_t)(2 * cy) * w];
-            uint8_t *o1 = o0 + w;
-            uint8_t *ou = &out->u[(size_t)cy * cw];
-            uint8_t *ov = &out->v[(size_t)cy * cw];
-            for (int cx = 0; cx < cw; cx++) {
-                int fx = ((2 * cx + 1) * 256) / LOW - 128;
-                int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
-                int tx = fx < 0 ? 0 : (fx & 255);
-                int x0 = 2 * cx;
-                int g = (yr0[1][x0] + yr0[1][x0 + 1] + yr1[1][x0] + yr1[1][x0 + 1] + 2) >> 2;
-                const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
-                                         (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
-                /* bilinear factors 0..256 (16 * 16 bits >> 8), range 0..256: wk <= 65536 */
-                const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
-                                         ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
-                int32_t wk[4], sumw = 0;
-                for (int k = 0; k < 4; k++) {
-                    wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
-                    sumw += wk[k];
+            /* The frames' rows, moved into place, with their luma on the common scale. */
+            Exposure ex[3];
+            for (int i = 0; i < 3; i++) {
+                const uint8_t *y0 = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
+                const uint8_t *y1 = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
+                const size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
+                const uint8_t *u = &frames[i].u[crow], *v = &frames[i].v[crow];
+                if (i != 1) {  /* the reference stays where it is */
+                    uint8_t *const *m = row + (i ? 3 : 0);
+                    shiftRow(y0, w, dx[i], m[0]);
+                    shiftRow(y1, w, dx[i], m[1]);
+                    shiftRow(u, cw, dx[i] / 2, m[2]);
+                    shiftRow(v, cw, dx[i] / 2, m[2] + cw);
+                    y0 = m[0];
+                    y1 = m[1];
+                    u = m[2];
+                    v = m[2] + cw;
+                    mapRow(y0, eFrame[i / 2], w, level[2 * i]);
+                    mapRow(y1, eFrame[i / 2], w, level[2 * i + 1]);
+                } else {
+                    times16Row(y0, w, level[2]);
+                    times16Row(y1, w, level[3]);
                 }
-                if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
-                    sumw = 0;
-                    for (int k = 0; k < 4; k++)
-                        sumw += (wk[k] = bil[k] << 8);
-                }
-                /* one reciprocal instead of a division per frame (no fast divide on Krait) */
-                const uint32_t inv = (1u << 30) / (uint32_t)sumw;
-                int pw[3];
-                for (int i = 0; i < count; i++) {
-                    int32_t a = 0;  /* <= 4 * 65536 * 4096 = 2^30 */
-                    for (int k = 0; k < 4; k++)
-                        a += wk[k] * wmap[i][node[k]];
-                    pw[i] = (int)(((uint64_t)(uint32_t)a * inv) >> 30);
-                }
-                /* luma: blend in reference-equivalent luma, then the highlight curve */
-                int gsum[3] = {0, 0, 0};  /* each frame's own 2x2 luma, for its chroma */
-                int osum = 0;
-                for (int px = 0; px < 2; px++) {
-                    int32_t e0 = 0, e1 = 0;  /* <= 4096 * emax (~10^4): < 2^26 */
-                    for (int i = 0; i < count; i++) {
-                        int sx = clampi(x0 + px + dx[i], 0, w - 1);
-                        const int a = yr0[i][sx], b = yr1[i][sx];
-                        gsum[i] += a + b;
-                        e0 += pw[i] * eFrame[i][a];
-                        e1 += pw[i] * eFrame[i][b];
-                    }
-                    const uint8_t v0 = tone[std::min((e0 + WSCALE / 2) >> WSHIFT, emax)];
-                    const uint8_t v1 = tone[std::min((e1 + WSCALE / 2) >> WSHIFT, emax)];
-                    o0[x0 + px] = v0;
-                    o1[x0 + px] = v1;
-                    osum += v0 + v1;
-                }
-                /*
-                 * chroma: each frame's chroma as a share of its own luma, blended,
-                 * then scaled by the output luma, so colour keeps its saturation
-                 * whichever exposure it comes from (32-bit: 4096 * 127 * 512 per
-                 * frame, 3 frames < 2^31)
-                 */
-                int32_t su = 0, sv = 0;
-                for (int i = 0; i < count; i++) {
-                    int sx = clampi(cx + dx[i] / 2, 0, cw - 1);
-                    const int32_t rg = recip[(gsum[i] + 2) >> 2];
-                    su += pw[i] * (ru[i][sx] - 128) * rg;
-                    sv += pw[i] * (rv[i][sx] - 128) * rg;
-                }
-                const int32_t ob = (osum + 2) >> 2;
-                ou[cx] = (uint8_t)clampi(128 + (((su >> 12) * ob) >> 12), 0, 255);
-                ov[cx] = (uint8_t)clampi(128 + (((sv >> 12) * ob) >> 12), 0, 255);
+                halveRows(y0, y1, mean[i], cw);
+                ex[i] = { level[2 * i], level[2 * i + 1], mean[i], u, v };
             }
+            float *su = shares.data(), *sv = su + cw;
+            blendRow(mean[1], node, Distance(cy), range, ex, cw, level[6], level[7], su, sv);
+            /* the highlight curve, then the colours: scaled by the output luma, so they keep their saturation */
+            uint8_t *o0 = &out->y[(size_t)(2 * cy) * w], *o1 = o0 + w;
+            curveRow(level[6], knee, tone.data(), w, o0);
+            curveRow(level[7], knee, tone.data(), w, o1);
+            halveRows(o0, o1, mean[3], cw);
+            colourRow(su, mean[3], cw, &out->u[(size_t)cy * cw]);
+            colourRow(sv, mean[3], cw, &out->v[(size_t)cy * cw]);
         }
     });
 

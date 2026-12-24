@@ -251,6 +251,18 @@ inline uint8x8_t divide(uint32x4_t lo, uint32x4_t hi, uint16x8_t norm) {
 }
 
 /*
+ * Brief: the first or the last four of 8 numbers as floats.
+ * Params: v - the numbers.
+ * Returns: four of them.
+ */
+inline float32x4_t lowFloats(uint16x8_t v) {
+    return vcvtq_f32_u32(vmovl_u16(vget_low_u16(v)));
+}
+inline float32x4_t highFloats(uint16x8_t v) {
+    return vcvtq_f32_u32(vmovl_u16(vget_high_u16(v)));
+}
+
+/*
  * Brief: one row of the colour filter: every sample of two planes becomes the
  *        mean of its neighbours in one direction, weighted by how close their
  *        brightness is.
@@ -289,32 +301,178 @@ inline void bilateralColour(const uint8_t *const *g, const uint8_t *const *u, co
     }
 }
 
+/* A table of 64 bytes in registers, for 8 look-ups at a time. */
+struct Table64 {
+    uint8x8x4_t lo, hi;
+
+    /*
+     * Brief: load the table.
+     * Params: t - 64 bytes.
+     */
+    explicit Table64(const uint8_t *t)
+        : lo{ { vld1_u8(t), vld1_u8(t + 8), vld1_u8(t + 16), vld1_u8(t + 24) } },
+          hi{ { vld1_u8(t + 32), vld1_u8(t + 40), vld1_u8(t + 48), vld1_u8(t + 56) } } {}
+
+    /*
+     * Brief: look up.
+     * Params: i - 8 positions.
+     * Returns: the bytes there, 0 for positions from 64 on.
+     */
+    inline uint8x8_t at(uint8x8_t i) const {
+        return vtbx4_u8(vtbl4_u8(lo, i), hi, vsub_u8(i, vdup_n_u8(32)));
+    }
+};
+
 /*
- * Brief: like bilateralColour() for one plane, with weights that also fall with the distance.
- * Params: g/s - per neighbour, the brightness and the plane; near - weight of each
- *         neighbour by its distance (255 = full); taps, range, n - as there; d - receives
- *         the result.
+ * Brief: how much a neighbour counts by its brightness, the formula of the filters (see RANGE_CUT).
+ * Params: d - difference; sigma - of the Gaussian it stands for.
+ * Returns: 0 to 1. It ends hard, so nothing leaks over the edge of a lamp.
+ */
+inline double rangeWeight(double d, double sigma) {
+    const double c = floor(RANGE_CUT * sigma);
+    return d >= c ? 0 : pow(1 - d * d / (c * c), 4);
+}
+
+/*
+ * How much a neighbour counts, by its distance (Gaussian) and by how much its brightness differs
+ * (rangeWeight()), as tables. Multiplying it out like Range8 takes three times as long on Krait.
+ */
+struct NearTable {
+    uint8_t t[MAX_RADIUS + 1][64];  /* [distance][difference], 0 to 63 */
+
+    /*
+     * Brief: work out the tables.
+     * Params: near - sigma of the distance; range - sigma of the brightness (up to 21, the tables
+     *         end at a difference of 63); r - largest distance.
+     */
+    NearTable(double near, double range, int r) {
+        for (int i = 0; i <= r; i++)
+            for (int d = 0; d < 64; d++)
+                t[i][d] = (uint8_t)lround(63 * exp(-0.5 * i * i / (near * near)) * rangeWeight(d, range));
+    }
+};
+
+/*
+ * Brief: one row of a filter for small maps: every sample becomes the mean of its neighbours in one
+ *        direction, weighted by distance and by how close their brightness is.
+ * Params: g/s - per neighbour, the brightness and the map, aligned so that index x belongs to
+ *         output x (2 * r + 1 rows, the middle one is the sample itself); near - the weights; r -
+ *         how far to look; n - samples (at least 8; the last group of 8 overlaps the one before if
+ *         need be); d - receives the result.
  * Returns: nothing.
  */
-inline void bilateralNear(const uint8_t *const *g, const uint8_t *const *s, const uint8_t *near, int taps,
-                          const Range8 &range, int n, uint8_t *d) {
-    const uint8_t *centre = g[taps / 2];
+inline void bilateralNear(const uint8_t *const *g, const uint8_t *const *s, const NearTable &near, int r, int n,
+                          uint8_t *d) {
+    const uint8x8_t most = vdup_n_u8(63);
     for (int x = 0; x < n; x += 8) {
         if (x + 8 > n)
             x = n - 8;
-        const uint8x8_t c = vld1_u8(centre + x);
-        uint16x8_t norm = vdupq_n_u16(0);
-        uint32x4_t a0 = vdupq_n_u32(0), a1 = a0;
-        for (int k = 0; k < taps; k++) {
-            const uint8x8_t w = vrshrn_n_u16(
-                    vmull_u8(range.weight8(vabd_u8(c, vld1_u8(g[k] + x))), vdup_n_u8(near[k])), 8);
-            const uint16x8_t p = vmull_u8(w, vld1_u8(s[k] + x));
-            norm = vaddw_u8(norm, w);
-            a0 = vaddw_u16(a0, vget_low_u16(p));
-            a1 = vaddw_u16(a1, vget_high_u16(p));
+        const uint8x8_t c = vld1_u8(g[r] + x);
+        uint16x8_t norm = vdupq_n_u16(63), part = vmull_u8(vld1_u8(s[r] + x), most);
+        uint32x4_t a0 = vmovl_u16(vget_low_u16(part)), a1 = vmovl_u16(vget_high_u16(part));
+        for (int i = 1; i <= r;) {
+            const int end = std::min(i + 2, r + 1);  /* 4 * 63 fits into 8 bits, 4 * 63 * 255 into 16 */
+            uint8x8_t sum = vdup_n_u8(0);
+            part = vdupq_n_u16(0);
+            for (; i < end; i++) {
+                const Table64 t(near.t[i]);
+                for (int at : { r - i, r + i }) {
+                    const uint8x8_t w = t.at(vabd_u8(c, vld1_u8(g[at] + x)));
+                    sum = vadd_u8(sum, w);
+                    part = vmlal_u8(part, w, vld1_u8(s[at] + x));
+                }
+            }
+            norm = vaddw_u8(norm, sum);
+            a0 = vaddw_u16(a0, vget_low_u16(part));
+            a1 = vaddw_u16(a1, vget_high_u16(part));
         }
         vst1_u8(d + x, divide(a0, a1, norm));
     }
+}
+
+/*
+ * How much the four nearest points of a coarse grid count for a block of 2x2 pixels, by distance only
+ * (bilinear, about 255 together). The grid has a point in the middle of every 8x8 pixels, so this
+ * repeats every 4 blocks along a row. The points outside of the picture are taken as copies of the
+ * ones at its edge.
+ */
+struct Distance {
+    uint8_t w[4][12];  /* top left, top right, bottom left, bottom right */
+
+    /*
+     * Brief: weights for a row.
+     * Params: row - row of blocks.
+     */
+    explicit Distance(int row) {
+        static const int at[4] = { 160, 224, 32, 96 };  /* way from one point to the next, of 256 */
+        const int ty = at[row & 3];
+        for (int i = 0; i < 12; i++) {
+            const int tx = at[i & 3];
+            w[0][i] = (uint8_t)(((256 - tx) * (256 - ty) * 255 + 32768) >> 16);
+            w[1][i] = (uint8_t)((tx * (256 - ty) * 255 + 32768) >> 16);
+            w[2][i] = (uint8_t)(((256 - tx) * ty * 255 + 32768) >> 16);
+            w[3][i] = (uint8_t)((tx * ty * 255 + 32768) >> 16);
+        }
+    }
+
+    /*
+     * Brief: the first of the two grid points around a block, in one direction.
+     * Params: i - number of the block; n - grid points.
+     * Returns: its number, at the edge the one inside.
+     */
+    static int before(int i, int n) { return clampi((i - 2) >> 2, 0, n - 1); }
+
+    /*
+     * Brief: the second one.
+     * Params: as for before().
+     * Returns: its number, at the edge the one inside.
+     */
+    static int after(int i, int n) { return clampi(((i - 2) >> 2) + 1, 0, n - 1); }
+};
+
+/*
+ * Brief: the grid point before and the one after each block of a row of 2x2 blocks (Distance::before()
+ *        and after()).
+ * Params: s - a row of the grid; n - its points; left/right - receive cw values each; cw - blocks.
+ * Returns: nothing.
+ */
+inline void spreadRow(const uint8_t *s, int n, uint8_t *left, uint8_t *right, int cw) {
+    for (int x = 0; x < std::min(2, cw); x++)
+        left[x] = right[x] = s[0];
+    uint32_t next = s[0] * 0x01010101u;
+    for (int x = 2, i = 0; x < cw; x += 4, i++) {
+        const uint32_t now = next;
+        next = s[std::min(i + 1, n - 1)] * 0x01010101u;
+        const int part = std::min(4, cw - x);
+        if (part == 4) {
+            memcpy(left + x, &now, 4);
+            memcpy(right + x, &next, 4);
+        } else {
+            memcpy(left + x, &now, part);
+            memcpy(right + x, &next, part);
+        }
+    }
+}
+
+/*
+ * Brief: brightness of a row of 8x8 blocks, the mean of 16 pixels of each.
+ * Params: r - the 4 odd rows of the blocks; n - blocks; d - receives n samples.
+ * Returns: how many blocks it did, a multiple of 4.
+ */
+inline int blockRow(const uint8_t *const *r, int n, uint8_t *d) {
+    int b = 0;
+    for (; b + 4 <= n; b += 4) {
+        uint16x8_t s0 = vdupq_n_u16(0), s1 = s0;
+        for (int i = 0; i < 4; i++) {  /* the odd pixels */
+            s0 = vsraq_n_u16(s0, vreinterpretq_u16_u8(vld1q_u8(r[i] + 8 * b)), 8);
+            s1 = vsraq_n_u16(s1, vreinterpretq_u16_u8(vld1q_u8(r[i] + 8 * b + 16)), 8);
+        }
+        const uint16x4_t p = vpadd_u16(vpadd_u16(vget_low_u16(s0), vget_high_u16(s0)),
+                                       vpadd_u16(vget_low_u16(s1), vget_high_u16(s1)));
+        const uint8x8_t m = vshrn_n_u16(vcombine_u16(p, p), 4);
+        vst1_lane_u32(reinterpret_cast<uint32_t *>(d + b), vreinterpret_u32_u8(m), 0);
+    }
+    return b;
 }
 
 /* The weights of the 16-bit luma filter, like Range8. */
@@ -597,34 +755,32 @@ inline float32x4_t squareRoot(float32x4_t v) {
  *        by how close their brightness is to the block's.
  * Params: luma - the blocks' own brightness; node - brightness of the four points per
  *         block (top left, top right, bottom left, bottom right), then their surroundings;
- *         tx - position between left and right points per block (0..255); ty - between top and
- *         bottom; range, gain - the curves; n - blocks (at least 8, a multiple of 8 is
+ *         dist - how much the points count by distance; range - by difference in brightness
+ *         (0..255, for 0..63); gain - the curve; n - blocks (at least 8, a multiple of 8 is
  *         fastest); y0/y1/u/v - the rows, changed in place.
  * Returns: nothing.
  */
-inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const uint8_t *tx, uint8_t ty,
-                        const Range8 &range, const ShadowGain &gain, int n, uint8_t *y0, uint8_t *y1, uint8_t *u,
+inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const Distance &dist,
+                        const uint8_t *range, const ShadowGain &gain, int n, uint8_t *y0, uint8_t *y1, uint8_t *u,
                         uint8_t *v) {
-    const uint8x8_t down = vdup_n_u8(ty), up = vdup_n_u8((uint8_t)(255 - ty));
+    const Table64 like(range);
     uint8_t rest[8 * 4];
     for (int x = 0; x < n; x += 8) {
         /* The last blocks, if fewer than 8, are worked on in copies: the rows are changed in place. */
         const int left = n - x;
         uint8_t *py0 = y0 + 2 * x, *py1 = y1 + 2 * x, *pu = u + x, *pv = v + x;
-        uint8_t in[10][8], ry[2][16];
-        const uint8_t *l = luma + x, *t = tx + x, *nd[8];
+        uint8_t in[9][8], ry[2][16];
+        const uint8_t *l = luma + x, *nd[8];
         for (int k = 0; k < 8; k++)
             nd[k] = node[k] + x;
         if (left < 8) {
             memset(in, 0, sizeof(in));
             memcpy(in[8], l, left);
-            memcpy(in[9], t, left);
             for (int k = 0; k < 8; k++) {
                 memcpy(in[k], nd[k], left);
                 nd[k] = in[k];
             }
             l = in[8];
-            t = in[9];
             memcpy(ry[0], py0, 2 * left);
             memcpy(ry[1], py1, 2 * left);
             memcpy(rest, pu, left);
@@ -634,20 +790,18 @@ inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const u
             pu = rest;
             pv = rest + 8;
         }
-        const uint8x8_t c = vld1_u8(l), right = vld1_u8(t), leftw = vmvn_u8(right);
-        uint16x8_t norm = vdupq_n_u16(0), plain = norm, dist = norm;
+        const uint8x8_t c = vld1_u8(l);
+        uint16x8_t norm = vdupq_n_u16(0), plain = norm;
         uint32x4_t a0 = vdupq_n_u32(0), a1 = a0;
         for (int k = 0; k < 4; k++) {
-            /* distance: the four add up to 255 at most */
-            const uint8x8_t d = vrshrn_n_u16(vmull_u8(k & 1 ? right : leftw, k & 2 ? down : up), 8);
-            const uint16x8_t wk = vmull_u8(d, range.weight8(vabd_u8(c, vld1_u8(nd[k]))));
+            const uint8x8_t d = vld1_u8(dist.w[k]);
+            const uint16x8_t wk = vmull_u8(d, like.at(vabd_u8(c, vld1_u8(nd[k]))));
             const uint8x8_t s = vld1_u8(nd[4 + k]);
             const uint16x8_t b = vmovl_u8(s);
             norm = vaddq_u16(norm, wk);
             a0 = vmlal_u16(a0, vget_low_u16(wk), vget_low_u16(b));
             a1 = vmlal_u16(a1, vget_high_u16(wk), vget_high_u16(b));
             plain = vmlal_u8(plain, d, s);
-            dist = vaddw_u8(dist, d);
         }
         /*
          * If none of the points resembles the block, all four count, by distance only, or its own
@@ -655,8 +809,7 @@ inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const u
          */
         const uint8x8_t none = vmovn_u16(vcltq_u16(norm, vdupq_n_u16(64)));
         const uint8x8_t alike = divide(a0, a1, vmaxq_u16(norm, vdupq_n_u16(1)));
-        const uint8x8_t any = vmax_u8(c, divide(vmovl_u16(vget_low_u16(plain)), vmovl_u16(vget_high_u16(plain)),
-                                                vmaxq_u16(dist, vdupq_n_u16(1))));
+        const uint8x8_t any = vmax_u8(c, vrshrn_n_u16(vsraq_n_u16(plain, plain, 8), 8));  /* / 255 */
         const uint8x8_t dark = vmvn_u8(vbsl_u8(none, any, alike));
         const uint16x8_t cube = vmull_u8(vshrn_n_u16(vmull_u8(dark, dark), 8), dark);
         /* what comes on top of the pixels, 8 fraction bits */
@@ -688,6 +841,234 @@ inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const u
             memcpy(u + x, rest, left);
             memcpy(v + x, rest + 8, left);
         }
+    }
+}
+
+/*
+ * Brief: copy a row that moves sideways. What comes in from outside repeats the edge.
+ * Params: s - the row; n - its length; shift - s[x + shift] becomes d[x]; d - receives n samples.
+ * Returns: nothing.
+ */
+inline void shiftRow(const uint8_t *s, int n, int shift, uint8_t *d) {
+    const int a = clampi(-shift, 0, n), b = clampi(n - shift, a, n);  /* d[a] to d[b - 1] come from inside */
+    memset(d, s[0], a);
+    if (b > a)
+        memcpy(d + a, s + a + shift, b - a);
+    memset(d + b, s[n - 1], n - b);
+}
+
+/*
+ * Brief: look up a row of pixels in a table.
+ * Params: s - n pixels; map - 256 values; n - length; d - receives n values.
+ * Returns: nothing.
+ */
+inline void mapRow(const uint8_t *s, const uint16_t *map, int n, uint16_t *d) {
+    int x = 0;
+    for (; x + 4 <= n; x += 4) {
+        uint32_t v;  /* four pixels with one access */
+        memcpy(&v, s + x, 4);
+        d[x] = map[v & 255];
+        d[x + 1] = map[(v >> 8) & 255];
+        d[x + 2] = map[(v >> 16) & 255];
+        d[x + 3] = map[v >> 24];
+    }
+    for (; x < n; x++)
+        d[x] = map[s[x]];
+}
+
+/*
+ * Brief: a row of pixels times 16.
+ * Params: s - n pixels; n - length; d - receives n values.
+ * Returns: nothing.
+ */
+inline void times16Row(const uint8_t *s, int n, uint16_t *d) {
+    int x = 0;
+    for (; x + 16 <= n; x += 16) {
+        const uint8x16_t v = vld1q_u8(s + x);
+        vst1q_u16(d + x, vshll_n_u8(vget_low_u8(v), 4));
+        vst1q_u16(d + x + 8, vshll_n_u8(vget_high_u8(v), 4));
+    }
+    for (; x < n; x++)
+        d[x] = (uint16_t)(16 * s[x]);
+}
+
+/* One of the exposures for blendRow(), already moved into place. */
+struct Exposure {
+    const uint16_t *e0, *e1;     /* two rows of brightness on the common scale, 2 per block */
+    const uint8_t *g, *u, *v;    /* per block: its own brightness and colours */
+};
+
+/*
+ * Brief: blend one row of 2x2 blocks of three exposures. How much each of them counts comes
+ *        from the four nearest points of a coarse grid, by distance and by how close their
+ *        brightness is to the block's (like in brightenRow()).
+ * Params: luma - the blocks' brightness in the middle exposure; node - per block: brightness of
+ *         the four points (top left, top right, bottom left, bottom right), their weights of
+ *         the dark exposure, their weights of the bright one (0..255, the rest is the middle
+ *         one's); dist - how much the points count by distance; range - by difference in
+ *         brightness (0..255, for all 256 differences; the usual way only sees the first 64);
+ *         f - dark, middle and bright exposure; n - blocks (at least 8; the last group of 8
+ *         overlaps the one before if need be); o0/o1 - receive the blended brightness on the
+ *         common scale (2 * n each); su/sv - receive the colours as a share of the brightness.
+ * Returns: nothing.
+ */
+inline void blendRow(const uint8_t *luma, const uint8_t *const *node, const Distance &dist, const uint8_t *range,
+                     const Exposure *f, int n, uint16_t *o0, uint16_t *o1, float *su, float *sv) {
+    const Table64 like(range);
+    const uint8x8_t mid = vdup_n_u8(128);
+    const uint16x8_t full = vdupq_n_u16(4096);
+    const float32x4_t half = vdupq_n_f32(0.5f), scale = vdupq_n_f32(4096.0f / 255), q12 = vdupq_n_f32(1.0f / 4096);
+    for (int x = 0; x < n; x += 8) {
+        if (x + 8 > n)
+            x = n - 8;
+        const uint8x8_t c = vld1_u8(luma + x);
+        /* the factors add up to 256 at most, so the sums fit into 16 bits */
+        uint16x8_t norm = vdupq_n_u16(0), a0 = norm, a2 = norm;
+        for (int k = 0; k < 4; k++) {
+            const uint8x8_t d = vld1_u8(dist.w[k] + (x & 3));
+            const uint8x8_t w = vrshrn_n_u16(vmull_u8(d, like.at(vabd_u8(c, vld1_u8(node[k] + x)))), 8);
+            norm = vaddw_u8(norm, w);
+            a0 = vmlal_u8(a0, w, vld1_u8(node[4 + k] + x));
+            a2 = vmlal_u8(a2, w, vld1_u8(node[8 + k] + x));
+        }
+        /*
+         * None of the points resembles the block, like at the edge of a lamp: then the least
+         * different one counts, or if all are very different, their distance only. That is rare, so
+         * it is done one by one.
+         */
+        if (vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(vcltq_u16(norm, vdupq_n_u16(8)))), 0)) {
+            uint16_t s[3][8];
+            vst1q_u16(s[0], a0);
+            vst1q_u16(s[1], a2);
+            vst1q_u16(s[2], norm);
+            for (int j = 0; j < 8; j++) {
+                if (s[2][j] >= 8)
+                    continue;
+                uint32_t w[4], sum = 0, m0 = 0, m2 = 0;
+                for (int pass = 0; pass < 2 && sum < 64; pass++) {
+                    sum = 0;
+                    for (int k = 0; k < 4; k++) {
+                        w[k] = dist.w[k][(x & 3) + j] * (pass ? 256 : range[abs(luma[x + j] - node[k][x + j])]);
+                        sum += w[k];
+                    }
+                }
+                for (int k = 0; k < 4; k++) {
+                    m0 += w[k] * node[4 + k][x + j];
+                    m2 += w[k] * node[8 + k][x + j];
+                }
+                s[0][j] = (uint16_t)((m0 + sum / 2) / sum);
+                s[1][j] = (uint16_t)((m2 + sum / 2) / sum);
+                s[2][j] = 1;
+            }
+            a0 = vld1q_u16(s[0]);
+            a2 = vld1q_u16(s[1]);
+            norm = vld1q_u16(s[2]);
+        }
+        /* Nothing to blend where only the middle exposure counts, and that is often half of the picture. */
+        const uint16x8_t others = vorrq_u16(a0, a2);
+        const uint16x4_t any = vorr_u16(vget_low_u16(others), vget_high_u16(others));
+        const bool plain = !vget_lane_u64(vreinterpret_u64_u16(any), 0);
+        const float32x4_t n0 = lowFloats(norm), n1 = highFloats(norm);
+        float32x4_t r0 = vrecpeq_f32(n0), r1 = vrecpeq_f32(n1);
+        r0 = vmulq_f32(vmulq_f32(r0, vrecpsq_f32(n0, r0)), scale);
+        r1 = vmulq_f32(vmulq_f32(r1, vrecpsq_f32(n1, r1)), scale);
+        /* shares of 4096 */
+        auto share = [&](uint16x8_t a) {
+            return vcombine_u16(vmovn_u32(vcvtq_u32_f32(vmlaq_f32(half, lowFloats(a), r0))),
+                                vmovn_u32(vcvtq_u32_f32(vmlaq_f32(half, highFloats(a), r1))));
+        };
+        uint16x8_t p[3];
+        if (plain) {
+            p[1] = full;
+            for (int h = 0; h < 2; h++) {
+                vst1q_u16(o0 + 2 * x + 8 * h, vld1q_u16(f[1].e0 + 2 * x + 8 * h));
+                vst1q_u16(o1 + 2 * x + 8 * h, vld1q_u16(f[1].e1 + 2 * x + 8 * h));
+            }
+        } else {
+            p[0] = vminq_u16(share(a0), full);
+            p[2] = vminq_u16(share(a2), vsubq_u16(full, p[0]));
+            p[1] = vsubq_u16(vsubq_u16(full, p[0]), p[2]);
+
+            /* brightness: a block is two pixels wide */
+            const uint16x8x2_t z0 = vzipq_u16(p[0], p[0]), z1 = vzipq_u16(p[1], p[1]), z2 = vzipq_u16(p[2], p[2]);
+            auto blend = [&](const uint16_t *s0, const uint16_t *s1, const uint16_t *s2, uint16_t *d) {
+                for (int h = 0; h < 2; h++) {
+                    const uint16x8_t v0 = vld1q_u16(s0 + 8 * h), v1 = vld1q_u16(s1 + 8 * h),
+                                     v2 = vld1q_u16(s2 + 8 * h);
+                    uint32x4_t lo = vmull_u16(vget_low_u16(v0), vget_low_u16(z0.val[h]));
+                    uint32x4_t hi = vmull_u16(vget_high_u16(v0), vget_high_u16(z0.val[h]));
+                    lo = vmlal_u16(lo, vget_low_u16(v1), vget_low_u16(z1.val[h]));
+                    hi = vmlal_u16(hi, vget_high_u16(v1), vget_high_u16(z1.val[h]));
+                    lo = vmlal_u16(lo, vget_low_u16(v2), vget_low_u16(z2.val[h]));
+                    hi = vmlal_u16(hi, vget_high_u16(v2), vget_high_u16(z2.val[h]));
+                    vst1q_u16(d + 8 * h, vcombine_u16(vrshrn_n_u32(lo, 12), vrshrn_n_u32(hi, 12)));
+                }
+            };
+            blend(f[0].e0 + 2 * x, f[1].e0 + 2 * x, f[2].e0 + 2 * x, o0 + 2 * x);
+            blend(f[0].e1 + 2 * x, f[1].e1 + 2 * x, f[2].e1 + 2 * x, o1 + 2 * x);
+        }
+
+        /* colours: each exposure's as a share of its own brightness */
+        float32x4_t u0 = vdupq_n_f32(0), u1 = u0, v0 = u0, v1 = u0;
+        for (int i = plain; i < (plain ? 2 : 3); i++) {
+            const uint16x8_t g = vmovl_u8(vmax_u8(vld1_u8(f[i].g + x), vdup_n_u8(8)));
+            const float32x4_t g0 = lowFloats(g), g1 = highFloats(g);
+            float32x4_t s0 = vrecpeq_f32(g0), s1 = vrecpeq_f32(g1);
+            s0 = vmulq_f32(vmulq_f32(s0, vrecpsq_f32(g0, s0)), lowFloats(p[i]));
+            s1 = vmulq_f32(vmulq_f32(s1, vrecpsq_f32(g1, s1)), highFloats(p[i]));
+            const int16x8_t du = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(f[i].u + x), mid));
+            const int16x8_t dv = vreinterpretq_s16_u16(vsubl_u8(vld1_u8(f[i].v + x), mid));
+            u0 = vmlaq_f32(u0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(du))), s0);
+            u1 = vmlaq_f32(u1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(du))), s1);
+            v0 = vmlaq_f32(v0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(dv))), s0);
+            v1 = vmlaq_f32(v1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(dv))), s1);
+        }
+        vst1q_f32(su + x, vmulq_f32(u0, q12));
+        vst1q_f32(su + x + 4, vmulq_f32(u1, q12));
+        vst1q_f32(sv + x, vmulq_f32(v0, q12));
+        vst1q_f32(sv + x + 4, vmulq_f32(v1, q12));
+    }
+}
+
+/*
+ * Brief: a row from the common scale back to pixels.
+ * Params: e - n brightnesses, 16 per level; knee - up to here the curve changes nothing; tone - the
+ *         curve, a pixel for every brightness; n - length; d - receives n pixels.
+ * Returns: nothing.
+ */
+inline void curveRow(const uint16_t *e, int knee, const uint8_t *tone, int n, uint8_t *d) {
+    const uint16x8_t limit = vdupq_n_u16((uint16_t)knee);
+    int x = 0;
+    for (; x + 32 <= n; x += 32) {
+        const uint16x8_t a = vld1q_u16(e + x), b = vld1q_u16(e + x + 8), v = vld1q_u16(e + x + 16),
+                         w = vld1q_u16(e + x + 24);
+        const uint16x8_t top = vcgtq_u16(vmaxq_u16(vmaxq_u16(a, b), vmaxq_u16(v, w)), limit);
+        if (vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(top)), 0)) {
+            for (int i = 0; i < 32; i++)
+                d[x + i] = tone[e[x + i]];
+        } else {
+            vst1q_u8(d + x, vcombine_u8(vrshrn_n_u16(a, 4), vrshrn_n_u16(b, 4)));
+            vst1q_u8(d + x + 16, vcombine_u8(vrshrn_n_u16(v, 4), vrshrn_n_u16(w, 4)));
+        }
+    }
+    for (; x < n; x++)
+        d[x] = tone[e[x]];
+}
+
+/*
+ * Brief: colours from their shares of the brightness.
+ * Params: s - n shares, from blendRow(); g - n brightnesses; n - at least 8; d - receives n samples.
+ * Returns: nothing.
+ */
+inline void colourRow(const float *s, const uint8_t *g, int n, uint8_t *d) {
+    const float32x4_t mid = vdupq_n_f32(128.5f);
+    for (int x = 0; x < n; x += 8) {
+        if (x + 8 > n)
+            x = n - 8;
+        const uint16x8_t b = vmovl_u8(vld1_u8(g + x));
+        const int32x4_t lo = vcvtq_s32_f32(vmlaq_f32(mid, vld1q_f32(s + x), lowFloats(b)));
+        const int32x4_t hi = vcvtq_s32_f32(vmlaq_f32(mid, vld1q_f32(s + x + 4), highFloats(b)));
+        vst1_u8(d + x, vqmovun_s16(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi))));
     }
 }
 
