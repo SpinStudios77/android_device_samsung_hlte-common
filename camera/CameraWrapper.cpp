@@ -23,7 +23,7 @@
 */
 
 // #define LOG_NDEBUG 0
-#define LOG_PARAMETERS
+// #define LOG_PARAMETERS
 
 #define LOG_TAG "CameraWrapper"
 #include <errno.h>
@@ -35,7 +35,9 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include <cutils/log.h>
@@ -44,10 +46,12 @@
 #include <utils/String8.h>
 #include <hardware/hardware.h>
 #include <hardware/camera.h>
+#include <media/hardware/HardwareAPI.h> /* VideoNativeHandleMetadata */
 #include <CameraParameters.h>
 
 #include "HdrFusion.h"
 
+using android::VideoNativeHandleMetadata;
 using android::hardware::camera::common::helper::CameraParameters;
 
 static const char DIS_DISABLE[] = "disable";
@@ -75,6 +79,7 @@ static int camera_get_number_of_cameras(void);
 static int camera_get_camera_info(int camera_id, struct camera_info *info);
 static int camera_send_command(struct camera_device * device, int32_t cmd,
                 int32_t arg1, int32_t arg2);
+int camera_set_parameters(struct camera_device * device, const char *params);
 static int camera_module_set_callbacks(const camera_module_callbacks_t *callbacks);
 static int camera_set_torch_mode(const char *camera_id, bool enabled);
 
@@ -167,6 +172,18 @@ struct ShotCapture {
     std::thread worker;
 };
 static ShotCapture gShot;
+
+/*
+ * Recording without copying the pictures. The HAL then sends a small struct per
+ * frame that names the buffer with the picture. It writes it the way Android 5
+ * did: type 0, camera source. Today's camera service only passes type 3, native
+ * handle source, on to the encoder's process; both look the same otherwise. So
+ * the wrapper changes the type on the way out, and puts the HAL's own type and
+ * handle back when the frame is returned.
+ */
+static std::mutex gVideoLock;
+static bool gVideoMetadata = false;  /* the HAL sends such structs, not pictures */
+static std::map<VideoNativeHandleMetadata *, native_handle_t *> gVideoHandles;  /* frames under way, the HAL's handle */
 
 /*
  * Module API 2.4 (the devices stay HALv1) so that the provider offers
@@ -378,8 +395,16 @@ static int check_vendor_module()
     return rv;
 }
 
-static char *camera_fixup_getparams(int __attribute__((unused)) id,
-    const char *settings)
+/*
+ * The sizes an app chose while the back camera works with others, see setup_video(); empty if they
+ * are the same. The app has to get its own sizes back, or the media recorder stops.
+ */
+static std::string gAppPreview, gAppVideo;
+static std::string gAppParams;  /* everything the app set for the back camera */
+static bool gSteady = false;    /* the app wants the stabilizer, and it's possible */
+static bool gSteadyOn = false;  /* the running preview is set up for it, see send_parameters() */
+
+static char *camera_fixup_getparams(int id, const char *settings)
 {
     CameraParameters params;
     params.unflatten(android::String8(settings));
@@ -407,6 +432,23 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
         sprintf(tmp, "%s,off", hfrValues);
         params.set(KEY_SUPPORTED_VIDEO_HIGH_FRAME_RATE_MODES, tmp);
     }
+
+    /* The HAL says no, but it has one for the back camera, see setup_video(). */
+    if (id == 0) {
+        params.set(CameraParameters::KEY_VIDEO_STABILIZATION_SUPPORTED, CameraParameters::TRUE);
+        params.set(CameraParameters::KEY_VIDEO_STABILIZATION, gSteady ? CameraParameters::TRUE : CameraParameters::FALSE);
+        if (!gAppPreview.empty()) {
+            params.set(CameraParameters::KEY_PREVIEW_SIZE, gAppPreview.c_str());
+            if (!gAppVideo.empty())
+                params.set(CameraParameters::KEY_VIDEO_SIZE, gAppVideo.c_str());
+        }
+    }
+
+    /*
+     * The HAL lists "15,30". The media recorder refuses every other rate, although the preview range
+     * covers them, on the back camera up to 120, of which 60 works for videos.
+     */
+    params.set(CameraParameters::KEY_SUPPORTED_PREVIEW_FRAME_RATES, id == 0 ? "15,24,30,60" : "15,24,30");
 
     /*
      * Offer the HDR and low-light shot modes as the standard "hdr" and "night"
@@ -441,6 +483,66 @@ static char *camera_fixup_getparams(int __attribute__((unused)) id,
     return ret;
 }
 
+/**
+ * Set up the HAL for a video. Samsung's own camera app knew how to get the stabilizer, 60 frames per
+ * second and 4K out of it; other apps only set the standard keys.
+ *
+ * Stabilizer (libvdis, it reads the gyroscope): starts with "video-stabilization" in recording mode,
+ * for 1080p (16:9 and 4:3) and 720p. The HAL then works with a larger picture (2304x1296 for 1080p)
+ * and cuts the steady part out for the video, see send_parameters(). "dis" would start another one
+ * from Qualcomm, whose statistics this HAL can't collect; the preview then fails.
+ *
+ * 4K and 60 frames per second: the post-processor makes preview and video in one pass only if both
+ * have the same size. In two passes (26 ms each in 4K) it isn't fast enough, 19 frames per second are
+ * left in 4K. So the preview gets the video's size.
+ *
+ * An app that looks at the preview pictures itself needs them in the size it chose, so it gets
+ * neither the stabilizer nor the 4K preview.
+ * @param params the app's parameters, changed as needed
+ * @param id camera
+ * @param video whether the app records or is about to
+ * @param callbacks whether the app gets the preview pictures as data
+ */
+static void setup_video(CameraParameters &params, int id, bool video, bool callbacks)
+{
+    int width = 0, height = 0, minFps = 0, maxFps = 0;
+    const char *stabilize = params.get(CameraParameters::KEY_VIDEO_STABILIZATION);
+    const bool steady = stabilize && !strcmp(stabilize, CameraParameters::TRUE);
+
+    params.set(KEY_ZSL, video ? ZSL_OFF : ZSL_ON);
+    params.set(KEY_DIS, DIS_DISABLE);
+    params.set(CameraParameters::KEY_VIDEO_STABILIZATION, CameraParameters::FALSE);
+    if (id != 0)
+        return;
+
+    gAppPreview.clear();
+    gAppVideo.clear();
+    gSteady = false;
+    if (!video || callbacks)
+        return;
+
+    params.getPreviewFpsRange(&minFps, &maxFps);
+    params.getVideoSize(&width, &height);
+    if (width <= 0 || height <= 0)
+        params.getPreviewSize(&width, &height);
+
+    const bool uhd = width == 3840 && height == 2160;
+    const bool fast = minFps == 60000 && maxFps == 60000;
+    gSteady = steady && !fast && ((width == 1920 && height == 1080) || (width == 1440 && height == 1080) ||
+            (width == 1280 && height == 720));
+    if (!uhd && !fast && !gSteady)
+        return;
+
+    const char *size = params.get(CameraParameters::KEY_PREVIEW_SIZE);
+    gAppPreview = size ? size : "";
+    size = params.get(CameraParameters::KEY_VIDEO_SIZE);
+    gAppVideo = size ? size : "";
+    params.setPreviewSize(width, height);
+    params.setVideoSize(width, height);
+    if (gSteady)
+        params.set(CameraParameters::KEY_VIDEO_STABILIZATION, CameraParameters::TRUE);
+}
+
 char * camera_fixup_setparams(struct camera_device * device, const char * settings)
 {
     int id = CAMERA_ID(device);
@@ -455,12 +557,9 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     const char* recordingHint = params.get(CameraParameters::KEY_RECORDING_HINT);
     bool isVideo = recordingHint && !strcmp(recordingHint, "true");
 
-    if (isVideo) {
-        params.set(KEY_DIS, DIS_DISABLE);
-        params.set(KEY_ZSL, ZSL_OFF);
-    } else {
-        params.set(KEY_ZSL, ZSL_ON);
-    }
+    if (id == 0)
+        gAppParams = settings;
+    setup_video(params, id, isVideo, VENDOR_CALL(device, msg_type_enabled, CAMERA_MSG_PREVIEW_FRAME) != 0);
 
     /*
      * The "hdr" and "night" scene modes are the wrapper's: the HAL gets "auto"
@@ -881,8 +980,47 @@ void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int 
     gUserDataCb(msg_type, data, index, metadata, gUserCameraDevice);
 }
 
+/**
+ * Prepare the struct of a recorded frame for the camera service, see gVideoHandles.
+ * @param data memory with the structs of all buffers
+ * @param index buffer with the frame
+ */
+static void video_frame_out(const camera_memory_t *data, unsigned index)
+{
+    std::lock_guard<std::mutex> lock(gVideoLock);
+    if (!gVideoMetadata || !data || !data->data || data->size < (index + 1) * sizeof(VideoNativeHandleMetadata))
+        return;
+    VideoNativeHandleMetadata *frame = (VideoNativeHandleMetadata *)data->data + index;
+    if (frame->eType != android::kMetadataBufferTypeCameraSource || !frame->pHandle)
+        return;
+    gVideoHandles[frame] = frame->pHandle;
+    frame->eType = android::kMetadataBufferTypeNativeHandleSource;
+}
+
+/**
+ * Put the HAL's values back into the struct of a returned frame, see gVideoHandles.
+ * @param opaque the struct; for a frame that came as a picture nothing happens
+ */
+static void video_frame_back(const void *opaque)
+{
+    std::lock_guard<std::mutex> lock(gVideoLock);
+    auto it = gVideoHandles.find((VideoNativeHandleMetadata *)opaque);
+    if (it == gVideoHandles.end())
+        return;
+    VideoNativeHandleMetadata *frame = it->first;
+    if (frame->pHandle != it->second) {
+        /* The service returned a copy, which belongs to us now. */
+        native_handle_close(frame->pHandle);
+        native_handle_delete(frame->pHandle);
+        frame->pHandle = it->second;
+    }
+    frame->eType = android::kMetadataBufferTypeCameraSource;
+    gVideoHandles.erase(it);
+}
+
 void camera_data_cb_timestamp(nsecs_t timestamp, int32_t msg_type,
         const camera_memory_t *data, unsigned index, __attribute__((unused)) void *user) {
+    video_frame_out(data, index);
     gUserDataCbTimestamp(timestamp, msg_type, data, index, gUserCameraDevice);
 }
 
@@ -924,6 +1062,12 @@ void camera_enable_msg_type(struct camera_device * device, int32_t msg_type)
         return;
 
     VENDOR_CALL(device, enable_msg_type, msg_type);
+    if (CAMERA_ID(device) == 0 && (msg_type & CAMERA_MSG_PREVIEW_FRAME) && !gAppPreview.empty() &&
+            !VENDOR_CALL(device, recording_enabled)) {
+        /* The app wants to see the pictures, so they must have the size it chose. */
+        const std::string settings = gAppParams;
+        camera_set_parameters(device, settings.c_str());
+    }
 }
 
 void camera_disable_msg_type(struct camera_device * device, int32_t msg_type)
@@ -948,6 +1092,27 @@ int camera_msg_type_enabled(struct camera_device * device, int32_t msg_type)
     return VENDOR_CALL(device, msg_type_enabled, msg_type);
 }
 
+/**
+ * Send parameters to the HAL. For the stabilizer they come twice, the way Samsung's app and media
+ * recorder did it: before the preview starts, "video-stabilization" makes the HAL enlarge the
+ * preview's and the video's picture. Once it runs, the key must be missing: "video-size" then
+ * means the finished picture, which the HAL needs to know when the recording starts.
+ * @param device camera
+ * @param settings parameters from camera_fixup_setparams()
+ * @param begin whether the preview is about to start
+ * @return 0, or an error of the HAL
+ */
+static int send_parameters(struct camera_device *device, const char *settings, bool begin)
+{
+    if (begin || CAMERA_ID(device) != 0 || !gSteadyOn)
+        return VENDOR_CALL(device, set_parameters, settings);
+
+    CameraParameters params;
+    params.unflatten(android::String8(settings));
+    params.remove(CameraParameters::KEY_VIDEO_STABILIZATION);
+    return VENDOR_CALL(device, set_parameters, params.flatten().c_str());
+}
+
 int camera_start_preview(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -956,7 +1121,16 @@ int camera_start_preview(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
-    return VENDOR_CALL(device, start_preview);
+    if (CAMERA_ID(device) != 0)
+        return VENDOR_CALL(device, start_preview);
+
+    if (gSteady)
+        send_parameters(device, fixed_set_params[0], true);
+    int rv = VENDOR_CALL(device, start_preview);
+    gSteadyOn = gSteady && rv == 0;
+    if (gSteadyOn)
+        send_parameters(device, fixed_set_params[0], false);
+    return rv;
 }
 
 void camera_stop_preview(struct camera_device * device)
@@ -968,6 +1142,8 @@ void camera_stop_preview(struct camera_device * device)
         return;
 
     VENDOR_CALL(device, stop_preview);
+    if (CAMERA_ID(device) == 0)
+        gSteadyOn = false;
 }
 
 int camera_preview_enabled(struct camera_device * device)
@@ -989,7 +1165,11 @@ int camera_store_meta_data_in_buffers(struct camera_device * device, int enable)
     if(!device)
         return -EINVAL;
 
-    return VENDOR_CALL(device, store_meta_data_in_buffers, enable);
+    int rv = VENDOR_CALL(device, store_meta_data_in_buffers, enable);
+    std::lock_guard<std::mutex> lock(gVideoLock);
+    gVideoMetadata = enable && rv == 0;
+    gVideoHandles.clear();
+    return rv;
 }
 
 int camera_start_recording(struct camera_device * device)
@@ -1029,12 +1209,10 @@ int camera_recording_enabled(struct camera_device * device)
 void camera_release_recording_frame(struct camera_device * device,
                 const void *opaque)
 {
-    ALOGI("%s", __FUNCTION__);
-    ALOGI("%s->%08X->%08X", __FUNCTION__, (uintptr_t)device, (uintptr_t)(((wrapper_camera_device_t*)device)->vendor));
-
     if(!device)
         return;
 
+    video_frame_back(opaque);
     VENDOR_CALL(device, release_recording_frame, opaque);
 }
 
@@ -1104,10 +1282,16 @@ int camera_set_parameters(struct camera_device * device, const char *params)
     if(!device)
         return -EINVAL;
 
-    char *tmp = NULL;
-    tmp = camera_fixup_setparams(device, params);
+    const char *tmp = camera_fixup_setparams(device, params);
+    if (CAMERA_ID(device) != 0 || gSteady == gSteadyOn || !VENDOR_CALL(device, preview_enabled) ||
+            VENDOR_CALL(device, recording_enabled))
+        return send_parameters(device, tmp, false);
 
-    int ret = VENDOR_CALL(device, set_parameters, tmp);
+    /* The stabilizer comes and goes with a new start of the preview. */
+    VENDOR_CALL(device, stop_preview);
+    gSteadyOn = false;
+    int ret = send_parameters(device, tmp, true);
+    camera_start_preview(device);
     return ret;
 }
 
@@ -1200,6 +1384,8 @@ static int camera_device_close(hw_device_t* device)
         if (fixed_set_params[i])
             free(fixed_set_params[i]);
     }
+    free(fixed_set_params);
+    fixed_set_params = NULL;
 
     wrapper_dev = (wrapper_camera_device_t*) device;
 
@@ -1296,6 +1482,11 @@ static int camera_device_open(const hw_module_t* module, const char* name,
         /* A freshly opened HAL starts with the HDR / low-light shot modes off. */
         if (cameraid < 2)
             gShotMode[cameraid] = SHOT_NORMAL;
+        if (cameraid == 0) {
+            gAppPreview.clear();
+            gAppVideo.clear();
+            gSteady = gSteadyOn = false;
+        }
 
         camera_ops = (camera_device_ops_t*)malloc(sizeof(*camera_ops));
         if(!camera_ops)
