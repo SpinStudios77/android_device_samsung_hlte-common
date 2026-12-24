@@ -1,0 +1,3 @@
+# Face unlock keeps its templates where a face HAL would
+allow system_server face_vendor_data_file:dir create_dir_perms;
+allow system_server face_vendor_data_file:file create_file_perms;

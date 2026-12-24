@@ -17,3 +17,6 @@
 # Board specific SELinux policy variable definitions
 BOARD_SEPOLICY_DIRS += \
     device/samsung/hlte-common/sepolicy/common
+
+SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += \
+    device/samsung/hlte-common/sepolicy/private
