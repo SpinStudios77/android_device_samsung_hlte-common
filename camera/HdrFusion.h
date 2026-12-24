@@ -28,18 +28,43 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hdr {
+
+/*
+ * An allocator that leaves plain numbers as they are instead of setting them to 0: the
+ * buffers of a photo are always written completely, and clearing them first costs time.
+ */
+template <typename T>
+struct RawAllocator : std::allocator<T> {
+    template <typename U> struct rebind { using other = RawAllocator<U>; };
+    RawAllocator() = default;
+    template <typename U> RawAllocator(const RawAllocator<U> &) {}
+    /*
+     * Brief: construct one element.
+     * Params: p - where; a - what from, if anything.
+     * Returns: nothing.
+     */
+    template <typename U, typename... A> void construct(U *p, A &&...a) {
+        if constexpr (sizeof...(A) == 0)
+            ::new ((void *)p) U;
+        else
+            ::new ((void *)p) U(std::forward<A>(a)...);
+    }
+};
+template <typename T> using Buffer = std::vector<T, RawAllocator<T>>;
 
 /* An image in planar YUV 4:2:0 (I420), even width and height. */
 struct Frame {
     int width = 0;
     int height = 0;
-    std::vector<uint8_t> y;  /* width * height */
-    std::vector<uint8_t> u;  /* (width / 2) * (height / 2) */
-    std::vector<uint8_t> v;  /* (width / 2) * (height / 2) */
+    Buffer<uint8_t> y;  /* width * height */
+    Buffer<uint8_t> u;  /* (width / 2) * (height / 2) */
+    Buffer<uint8_t> v;  /* (width / 2) * (height / 2) */
 };
 
 /*
@@ -77,10 +102,10 @@ class Aligner {
     int mLevels = 0;
     bool mFlat = true;
     std::vector<int> mW, mH;                       /* per level size */
-    std::vector<std::vector<uint8_t>> mTb, mEb;    /* per level threshold/exclusion bitmaps */
+    std::vector<Buffer<uint8_t>> mTb, mEb;         /* per level threshold/exclusion bitmaps */
     /* Full-resolution patch of the reference for the final one-pixel refinement. */
     int mPx = 0, mPy = 0, mPw = 0, mPh = 0;
-    std::vector<uint8_t> mPtb, mPeb;
+    Buffer<uint8_t> mPtb, mPeb;
 };
 
 /*
@@ -107,26 +132,28 @@ class NightMerger {
     void add(const Frame &f, int *dx, int *dy);
 
     /*
-     * Brief: average the sums, smooth the chroma noise and hand the result over
+     * Brief: average the sums, reduce what noise is left and hand the result over
      *        (the merger is empty afterwards).
-     * Params: out - receives the merged image.
+     * Params: out - receives the merged image; night - also balance the colours a little and
+     *         open up the shadows, the look of the night mode. Without it the result
+     *         looks like a single photo, with less noise.
      * Returns: how many frames went into the merge.
      */
-    int finish(Frame *out);
+    int finish(Frame *out, bool night);
 
   private:
     Frame mRef;
     Aligner mAligner;
     int mFrames = 0;
-    std::vector<uint16_t> mSumY, mSumU, mSumV;  /* per pixel / chroma sample */
-    std::vector<uint8_t> mCount;                /* frames used, per 2x2 block */
+    Buffer<uint16_t> mSumY, mSumU, mSumV;       /* per pixel / chroma sample */
+    Buffer<uint8_t> mCount;                     /* frames used, per 2x2 block */
 };
 
 /*
  * Brief: local tone mapping of a night shot: each area is brightened by a gain
  *        chosen from its edge-aware surroundings (dark areas up to NIGHT_MAX_GAIN,
  *        bright ones barely), so shadows open up and textures keep their contrast.
- *        NightMerger::finish() runs it; exposed for the host preview tool.
+ *        NightMerger::finish() and fuse() run it.
  * Params: img - the image, changed in place; lift - strength of the shadow curve
  *         (the gain of surroundings b on 0..1 is 1 + lift * (1 - b)^3).
  * Returns: nothing.
@@ -200,6 +227,20 @@ struct ExifInfo {
     std::string make;        /* e.g. "SAMSUNG" (left out when empty) */
     std::string model;       /* e.g. "SM-N9005" (left out when empty) */
     std::string dateTime;    /* "YYYY:MM:DD HH:MM:SS", local time (left out when empty) */
+    int shutter = 0;         /* exposure time of each frame, 1/x s (0: not known) */
+    int iso = 0;             /* sensitivity (0: not known) */
+    int exposureBias = 0;    /* exposure compensation in tenths of an EV */
+    int fNumber = 0;         /* aperture in hundredths, e.g. 220 (0: not known) */
+    int focalLength = 0;     /* in hundredths of a millimetre (0: not known) */
+    int focalLength35 = 0;   /* in millimetres of a 35 mm camera (0: not known) */
+    bool flash = false;      /* the lamp was on */
+    int whiteBalance = 0;    /* 0 automatic, 1 chosen by hand */
+    bool location = false;   /* the next four are known */
+    double latitude = 0;     /* degrees, north is positive */
+    double longitude = 0;    /* degrees, east is positive */
+    double altitude = 0;     /* metres above sea level */
+    long gpsTime = 0;        /* seconds since 1970 UTC (0: not known) */
+    std::string gpsMethod;   /* how the location was found, e.g. "GPS" (left out when empty) */
     bool thumbnail = true;   /* embed a 512-pixel-wide JPEG thumbnail, as the camera does */
 };
 

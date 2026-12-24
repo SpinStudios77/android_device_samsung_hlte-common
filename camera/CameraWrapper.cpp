@@ -721,7 +721,7 @@ static void shot_worker()
             used++;
         }
         if (used > 0)
-            merger.finish(&result);
+            merger.finish(&result, true);
         ALOGI("Night: %d frames %dx%d, shifts%s, merged in %lld ms", used, result.width,
               result.height, shifts, ms(t0, std::chrono::steady_clock::now()));
     }

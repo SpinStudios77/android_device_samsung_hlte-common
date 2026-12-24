@@ -15,22 +15,26 @@
  */
 
 #include "HdrFusion.h"
+#include "PhotoKernels.h"
 
 #include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <algorithm>
 #include <functional>
-#include <thread>
+#include <mutex>
 
 extern "C" {
 #include <jpeglib.h>
 }
 
 namespace hdr {
+
+using namespace kernels;
 
 namespace {
 
@@ -79,8 +83,6 @@ const int WB_LUMA_MAX = 235;
 const int LUMA_NR_RADIUS = 3;
 /* Night shots: luma noise reduction strength (in units of the measured noise). */
 const double NIGHT_NR = 1.5;
-/* Threads for the per-row image work (the Note 3 has 4 cores). */
-const int WORK_THREADS = 4;
 /*
  * HDR (see fuse and learnResponse): linear light above which highlights are
  * rolled off (0.5 = luma ~186), strength of the local shadow lift (gain
@@ -108,41 +110,11 @@ inline int alignUp(int v, int a) {
     return (v + a - 1) & ~(a - 1);
 }
 
-/*
- * Brief: clamp an int into [lo, hi].
- * Params: v - value; lo/hi - bounds.
- * Returns: the clamped value.
- */
-inline int clampi(int v, int lo, int hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
-}
-
-/*
- * Brief: run fn over [0, n) split into contiguous chunks on up to WORK_THREADS
- *        threads (the calling thread takes the first chunk). The chunks must
- *        not write to each other's data.
- * Params: n - number of items (rows); fn - fn(first, last) handles [first, last).
- * Returns: when every chunk is done.
- */
-void parallelFor(int n, const std::function<void(int, int)> &fn) {
-    const int t = std::min(WORK_THREADS, std::max(1, n / 64));
-    if (t <= 1) {
-        fn(0, n);
-        return;
-    }
-    std::vector<std::thread> threads;
-    for (int i = 1; i < t; i++)
-        threads.emplace_back(fn, (int)((int64_t)n * i / t), (int)((int64_t)n * (i + 1) / t));
-    fn(0, n / t);
-    for (auto &th : threads)
-        th.join();
-}
-
 /* A grayscale image used by the alignment pyramid. */
 struct Gray {
     int w = 0;
     int h = 0;
-    std::vector<uint8_t> p;
+    Buffer<uint8_t> p;
 };
 
 /*
@@ -156,10 +128,7 @@ void halve(const Gray &src, Gray *dst) {
     dst->p.resize((size_t)dst->w * dst->h);
     for (int y = 0; y < dst->h; y++) {
         const uint8_t *r0 = &src.p[(size_t)(2 * y) * src.w];
-        const uint8_t *r1 = r0 + src.w;
-        uint8_t *d = &dst->p[(size_t)y * dst->w];
-        for (int x = 0; x < dst->w; x++)
-            d[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2;
+        halveRows(r0, r0 + src.w, &dst->p[(size_t)y * dst->w], dst->w);
     }
 }
 
@@ -170,11 +139,23 @@ void halve(const Gray &src, Gray *dst) {
  *         where |pixel - median| > 4.
  * Returns: nothing.
  */
-void bitmaps(const Gray &g, std::vector<uint8_t> *tb, std::vector<uint8_t> *eb) {
-    size_t n = (size_t)g.w * g.h;
+void bitmaps(const Gray &g, Buffer<uint8_t> *tb, Buffer<uint8_t> *eb) {
+    const size_t n = (size_t)g.w * g.h;
     uint32_t hist[256] = {0};
-    for (size_t i = 0; i < n; i++)
-        hist[g.p[i]]++;
+    std::mutex lock;
+    parallelFor(g.h, [&](int y0, int y1) {
+        /* Four counters per value: neighbours are often equal, and each would wait for the one before. */
+        uint32_t part[4][256] = {{0}};
+        const uint8_t *p = g.p.data() + (size_t)y0 * g.w, *end = g.p.data() + (size_t)y1 * g.w;
+        for (; p + 4 <= end; p += 4)
+            for (int k = 0; k < 4; k++)
+                part[k][p[k]]++;
+        for (; p < end; p++)
+            part[0][*p]++;
+        std::lock_guard<std::mutex> guard(lock);
+        for (int v = 0; v < 256; v++)
+            hist[v] += part[0][v] + part[1][v] + part[2][v] + part[3][v];
+    });
     size_t acc = 0;
     int median = 0;
     for (; median < 255; median++) {
@@ -184,11 +165,10 @@ void bitmaps(const Gray &g, std::vector<uint8_t> *tb, std::vector<uint8_t> *eb) 
     }
     tb->resize(n);
     eb->resize(n);
-    for (size_t i = 0; i < n; i++) {
-        int v = g.p[i];
-        (*tb)[i] = v > median;
-        (*eb)[i] = abs(v - median) > 4;
-    }
+    parallelFor(g.h, [&](int y0, int y1) {
+        const size_t at = (size_t)y0 * g.w;
+        threshold(&g.p[at], (y1 - y0) * g.w, (uint8_t)median, 4, &(*tb)[at], &(*eb)[at]);
+    });
 }
 
 /*
@@ -199,8 +179,8 @@ void bitmaps(const Gray &g, std::vector<uint8_t> *tb, std::vector<uint8_t> *eb) 
  * Returns: the mismatch count over the overlapping area, scaled to the full
  *          area so that different shifts compare fairly.
  */
-uint64_t mismatch(int w, int h, const std::vector<uint8_t> &t1, const std::vector<uint8_t> &e1,
-                  const std::vector<uint8_t> &t2, const std::vector<uint8_t> &e2, int sx, int sy,
+uint64_t mismatch(int w, int h, const Buffer<uint8_t> &t1, const Buffer<uint8_t> &e1,
+                  const Buffer<uint8_t> &t2, const Buffer<uint8_t> &e2, int sx, int sy,
                   int ystep) {
     int x0 = std::max(0, -sx), x1 = std::min(w, w - sx);
     int y0 = std::max(0, -sy), y1 = std::min(h, h - sy);
@@ -208,13 +188,35 @@ uint64_t mismatch(int w, int h, const std::vector<uint8_t> &t1, const std::vecto
         return UINT64_MAX;
     uint64_t err = 0;
     for (int y = y0; y < y1; y += ystep) {
-        const uint8_t *a = &t1[(size_t)y * w], *ae = &e1[(size_t)y * w];
-        const uint8_t *b = &t2[(size_t)(y + sy) * w + sx], *be = &e2[(size_t)(y + sy) * w + sx];
-        for (int x = x0; x < x1; x++)
-            err += (a[x] ^ b[x]) & ae[x] & be[x];
+        const size_t a = (size_t)y * w + x0, b = (size_t)(y + sy) * w + sx + x0;
+        err += countDifferent(&t1[a], &e1[a], &t2[b], &e2[b], x1 - x0);
     }
     uint64_t area = (uint64_t)(x1 - x0) * ((y1 - y0 + ystep - 1) / ystep);
     return err * ((uint64_t)w * h) / area;
+}
+
+/*
+ * Brief: the best of the 9 shifts up to one step around a start.
+ * Params: cost - cost(ox, oy) of an offset, -1..1 each way, a number of differing
+ *         places; ox/oy - receive the best offset (the start itself, unless another one
+ *         is better by more than chance: in the dark, noise is all there is to compare);
+ *         threads - whether the comparisons are large enough for several threads.
+ * Returns: nothing.
+ */
+void bestNeighbour(const std::function<uint64_t(int, int)> &cost, bool threads, int *ox, int *oy) {
+    uint64_t e[9];
+    parallelFor(9, [&](int first, int last) {
+        for (int i = first; i < last; i++)
+            e[i] = cost(i % 3 - 1, i / 3 - 1);
+    }, threads ? 1 : 9);
+    int best = 4;
+    for (int i = 0; i < 9; i++)
+        if (e[i] < e[best])
+            best = i;
+    if ((double)(e[4] - e[best]) < 5 * sqrt((double)e[4]))
+        best = 4;
+    *ox = best % 3 - 1;
+    *oy = best / 3 - 1;
 }
 
 /*
@@ -226,13 +228,12 @@ void halfLuma(const Frame &f, Gray *g) {
     g->w = f.width / 2;
     g->h = f.height / 2;
     g->p.resize((size_t)g->w * g->h);
-    for (int y = 0; y < g->h; y++) {
-        const uint8_t *r0 = &f.y[(size_t)(2 * y) * f.width];
-        const uint8_t *r1 = r0 + f.width;
-        uint8_t *d = &g->p[(size_t)y * g->w];
-        for (int x = 0; x < g->w; x++)
-            d[x] = (r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1] + 2) >> 2;
-    }
+    parallelFor(g->h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const uint8_t *r0 = &f.y[(size_t)(2 * y) * f.width];
+            halveRows(r0, r0 + f.width, &g->p[(size_t)y * g->w], g->w);
+        }
+    });
 }
 
 /*
@@ -240,7 +241,7 @@ void halfLuma(const Frame &f, Gray *g) {
  * Params: eb - exclusion bitmap (1 = trusted).
  * Returns: the trusted fraction, 0..1.
  */
-double trustedShare(const std::vector<uint8_t> &eb) {
+double trustedShare(const Buffer<uint8_t> &eb) {
     size_t n = 0;
     for (uint8_t v : eb)
         n += v;
@@ -273,19 +274,16 @@ bool copyNv16(const uint8_t *data, size_t size, int width, int height, Frame *ou
     out->y.resize((size_t)width * height);
     out->u.resize((size_t)(width / 2) * (height / 2));
     out->v.resize((size_t)(width / 2) * (height / 2));
-    for (int y = 0; y < height; y++)
-        memcpy(&out->y[(size_t)y * width], data + (size_t)y * stride, width);
     const uint8_t *uv = data + (size_t)stride * scan;
-    for (int y = 0; y < height / 2; y++) {
-        const uint8_t *r0 = uv + (size_t)(2 * y) * stride;
-        const uint8_t *r1 = r0 + stride;
-        uint8_t *u = &out->u[(size_t)y * (width / 2)];
-        uint8_t *v = &out->v[(size_t)y * (width / 2)];
-        for (int x = 0; x < width / 2; x++) {
-            u[x] = (r0[2 * x] + r1[2 * x] + 1) >> 1;
-            v[x] = (r0[2 * x + 1] + r1[2 * x + 1] + 1) >> 1;
+    parallelFor(height / 2, [&](int y0, int y1) {
+        for (int y = 2 * y0; y < 2 * y1; y++)
+            memcpy(&out->y[(size_t)y * width], data + (size_t)y * stride, width);
+        for (int y = y0; y < y1; y++) {
+            const uint8_t *r0 = uv + (size_t)(2 * y) * stride;
+            const size_t at = (size_t)y * (width / 2);
+            splitChroma(r0, r0 + stride, &out->u[at], &out->v[at], width / 2);
         }
-    }
+    });
     return true;
 }
 
@@ -346,31 +344,19 @@ void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
     }
     int sx = 0, sy = 0;
     for (int l = mLevels - 1; l >= 0; l--) {
-        std::vector<uint8_t> tt, te;
+        Buffer<uint8_t> tt, te;
         bitmaps(pyr[l], &tt, &te);
         sx *= 2;
         sy *= 2;
         if (l == mLevels - 1)
             sx = sy = 0;
-        /* The centre goes first and wins ties: no evidence, no move. */
         const int ystep = l == 0 ? 2 : 1;
-        int bx = sx, by = sy;
-        uint64_t best = mismatch(mW[l], mH[l], mTb[l], mEb[l], tt, te, sx, sy, ystep);
-        for (int oy = -1; oy <= 1; oy++) {
-            for (int ox = -1; ox <= 1; ox++) {
-                if (!ox && !oy)
-                    continue;
-                uint64_t e = mismatch(mW[l], mH[l], mTb[l], mEb[l], tt, te, sx + ox, sy + oy,
-                                      ystep);
-                if (e < best) {
-                    best = e;
-                    bx = sx + ox;
-                    by = sy + oy;
-                }
-            }
-        }
-        sx = bx;
-        sy = by;
+        int bx, by;
+        bestNeighbour([&](int ox, int oy) {
+            return mismatch(mW[l], mH[l], mTb[l], mEb[l], tt, te, sx + ox, sy + oy, ystep);
+        }, l < 2, &bx, &by);
+        sx += bx;
+        sy += by;
     }
     /* Level 0 is half resolution: full-resolution shifts are even. */
     *dx = clampi(sx * 2, -MAX_SHIFT, MAX_SHIFT);
@@ -378,8 +364,7 @@ void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
 
     /*
      * Refine to the pixel on the full-resolution patch: bitmaps of the frame's
-     * patch at the even shift with a one-pixel margin, then the 9 neighbours
-     * (the centre first, winning ties).
+     * patch at the even shift with a one-pixel margin, then the 9 neighbours.
      */
     if (mPw == 0)
         return;
@@ -393,33 +378,17 @@ void Aligner::shiftOf(const Frame &f, int *dx, int *dy) const {
     patch.p.resize((size_t)fw * fh);
     for (int y = 0; y < fh; y++)
         memcpy(&patch.p[(size_t)y * fw], &f.y[(size_t)(fy0 + y) * f.width + fx0], fw);
-    std::vector<uint8_t> tb, eb;
+    Buffer<uint8_t> tb, eb;
     bitmaps(patch, &tb, &eb);
-    auto cost = [&](int ox, int oy) {
+    int bx, by;
+    bestNeighbour([&](int ox, int oy) {
         uint64_t err = 0;
         for (int y = 0; y < mPh; y++) {
-            const uint8_t *a = &mPtb[(size_t)y * mPw], *ae = &mPeb[(size_t)y * mPw];
-            const uint8_t *b = &tb[(size_t)(y + 1 + oy) * fw + 1 + ox];
-            const uint8_t *be = &eb[(size_t)(y + 1 + oy) * fw + 1 + ox];
-            for (int x = 0; x < mPw; x++)
-                err += (a[x] ^ b[x]) & ae[x] & be[x];
+            const size_t a = (size_t)y * mPw, b = (size_t)(y + 1 + oy) * fw + 1 + ox;
+            err += countDifferent(&mPtb[a], &mPeb[a], &tb[b], &eb[b], mPw);
         }
         return err;
-    };
-    int bx = 0, by = 0;
-    uint64_t best = cost(0, 0);
-    for (int oy = -1; oy <= 1; oy++) {
-        for (int ox = -1; ox <= 1; ox++) {
-            if (!ox && !oy)
-                continue;
-            uint64_t e = cost(ox, oy);
-            if (e < best) {
-                best = e;
-                bx = ox;
-                by = oy;
-            }
-        }
-    }
+    }, true, &bx, &by);
     *dx = clampi(*dx + bx, -MAX_SHIFT, MAX_SHIFT);
     *dy = clampi(*dy + by, -MAX_SHIFT, MAX_SHIFT);
 }
@@ -441,55 +410,84 @@ void NightMerger::start(Frame &&ref) {
     mRef = std::move(ref);
     mAligner.setReference(mRef);
     mFrames = 1;
-    mSumY.assign(mRef.y.begin(), mRef.y.end());
-    mSumU.assign(mRef.u.begin(), mRef.u.end());
-    mSumV.assign(mRef.v.begin(), mRef.v.end());
-    mCount.assign((size_t)(mRef.width / 2) * (mRef.height / 2), 1);
+    /* The sums start with the first frame. */
+    auto widen = [](const Buffer<uint8_t> &from, Buffer<uint16_t> *to, size_t first, size_t last) {
+        std::copy(from.begin() + first, from.begin() + last, to->begin() + first);
+    };
+    const int w = mRef.width, cw = w / 2, ch = mRef.height / 2;
+    mSumY.resize(mRef.y.size());
+    mSumU.resize(mRef.u.size());
+    mSumV.resize(mRef.v.size());
+    mCount.resize((size_t)cw * ch);
+    parallelFor(ch, [&](int c0, int c1) {
+        widen(mRef.y, &mSumY, (size_t)(2 * c0) * w, (size_t)(2 * c1) * w);
+        widen(mRef.u, &mSumU, (size_t)c0 * cw, (size_t)c1 * cw);
+        widen(mRef.v, &mSumV, (size_t)c0 * cw, (size_t)c1 * cw);
+        memset(&mCount[(size_t)c0 * cw], 1, (size_t)(c1 - c0) * cw);
+    });
 }
 
 void NightMerger::add(const Frame &f, int *dx, int *dy) {
     *dx = *dy = 0;
-    if (mFrames == 0 || f.width != mRef.width || f.height != mRef.height)
+    if (mFrames == 0 || mFrames >= MAX_FRAMES || f.width != mRef.width || f.height != mRef.height)
         return;
     mAligner.shiftOf(f, dx, dy);
     const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
-    for (int cy = 0; cy < ch; cy++) {
-        const uint8_t *r0 = &mRef.y[(size_t)(2 * cy) * w];
-        const uint8_t *r1 = r0 + w;
-        const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + *dy, 0, h - 1) * w];
-        const uint8_t *f1 = &f.y[(size_t)clampi(2 * cy + 1 + *dy, 0, h - 1) * w];
-        const uint8_t *fu = &f.u[(size_t)clampi(cy + *dy / 2, 0, ch - 1) * cw];
-        const uint8_t *fv = &f.v[(size_t)clampi(cy + *dy / 2, 0, ch - 1) * cw];
-        uint16_t *s0 = &mSumY[(size_t)(2 * cy) * w];
-        uint16_t *s1 = s0 + w;
-        for (int cx = 0; cx < cw; cx++) {
-            int x0 = 2 * cx;
-            int xa = clampi(x0 + *dx, 0, w - 1), xb = clampi(x0 + 1 + *dx, 0, w - 1);
-            int gr = r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1];
-            int gf = f0[xa] + f0[xb] + f1[xa] + f1[xb];
-            /*
-             * Ghost rejection: skip this block of the frame when it differs from the
-             * reference by more than noise would explain (the threshold grows with
-             * brightness, like shot noise). Moving things stay as in the first frame.
-             */
-            int thr = 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE);
-            if (abs(gf - gr) > thr)
-                continue;
-            s0[x0] += f0[xa];
-            s0[x0 + 1] += f0[xb];
-            s1[x0] += f1[xa];
-            s1[x0 + 1] += f1[xb];
-            int cxs = clampi(cx + *dx / 2, 0, cw - 1);
-            size_t c = (size_t)cy * cw + cx;
-            mSumU[c] += fu[cxs];
-            mSumV[c] += fv[cxs];
-            mCount[c]++;
+    const int sx = *dx, sy = *dy, csx = sx / 2, csy = sy / 2;
+    /* The blocks whose pixels all lie inside the moved frame go through the fast loop. */
+    int first = 0;
+    while (first < cw && (2 * first + sx < 0 || first + csx < 0))
+        first++;
+    int last = cw;
+    while (last > first && (2 * last - 1 + sx > w - 1 || last - 1 + csx > cw - 1))
+        last--;
+    parallelFor(ch, [&](int c0, int c1) {
+        for (int cy = c0; cy < c1; cy++) {
+            const uint8_t *r0 = &mRef.y[(size_t)(2 * cy) * w];
+            const uint8_t *r1 = r0 + w;
+            const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + sy, 0, h - 1) * w];
+            const uint8_t *f1 = &f.y[(size_t)clampi(2 * cy + 1 + sy, 0, h - 1) * w];
+            const uint8_t *fu = &f.u[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
+            const uint8_t *fv = &f.v[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
+            uint16_t *s0 = &mSumY[(size_t)(2 * cy) * w];
+            uint16_t *s1 = s0 + w;
+            uint16_t *su = &mSumU[(size_t)cy * cw], *sv = &mSumV[(size_t)cy * cw];
+            uint8_t *count = &mCount[(size_t)cy * cw];
+            const int done = first + addBlocks(r0 + 2 * first, r1 + 2 * first, f0 + 2 * first + sx, f1 + 2 * first + sx,
+                                               fu + first + csx, fv + first + csx, last - first, GHOST_BASE,
+                                               s0 + 2 * first, s1 + 2 * first, su + first, sv + first, count + first);
+            for (int cx = 0; cx < cw; cx++) {
+                if (cx == first)
+                    cx = done;
+                if (cx >= cw)
+                    break;
+                int x0 = 2 * cx;
+                int xa = clampi(x0 + sx, 0, w - 1), xb = clampi(x0 + 1 + sx, 0, w - 1);
+                int gr = r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1];
+                int gf = f0[xa] + f0[xb] + f1[xa] + f1[xb];
+                /*
+                 * Ghost rejection: skip this block of the frame when it differs from the
+                 * reference by more than noise would explain (the threshold grows with
+                 * brightness, like shot noise). Moving things stay as in the first frame.
+                 */
+                int thr = 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE);
+                if (abs(gf - gr) > thr)
+                    continue;
+                s0[x0] += f0[xa];
+                s0[x0 + 1] += f0[xb];
+                s1[x0] += f1[xa];
+                s1[x0 + 1] += f1[xb];
+                int cxs = clampi(cx + csx, 0, cw - 1);
+                su[cx] += fu[cxs];
+                sv[cx] += fv[cxs];
+                count[cx]++;
+            }
         }
-    }
+    });
     mFrames++;
 }
 
-int NightMerger::finish(Frame *out) {
+int NightMerger::finish(Frame *out, bool night) {
     const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
     const int used = mFrames;
     out->width = w;
@@ -498,102 +496,120 @@ int NightMerger::finish(Frame *out) {
     out->u.resize((size_t)cw * ch);
     out->v.resize((size_t)cw * ch);
 
-    /* Average: multiply by 65536 / count instead of dividing. */
-    uint32_t recip[256];
-    recip[0] = 65536;
-    for (int c = 1; c < 256; c++)
-        recip[c] = (65536 + c / 2) / c;
-    for (int cy = 0; cy < ch; cy++) {
-        for (int cx = 0; cx < cw; cx++) {
-            size_t c = (size_t)cy * cw + cx;
-            uint32_t r = recip[mCount[c]];
-            size_t p = (size_t)(2 * cy) * w + 2 * cx;
-            out->y[p] = (uint8_t)((mSumY[p] * r + 32768) >> 16);
-            out->y[p + 1] = (uint8_t)((mSumY[p + 1] * r + 32768) >> 16);
-            out->y[p + w] = (uint8_t)((mSumY[p + w] * r + 32768) >> 16);
-            out->y[p + w + 1] = (uint8_t)((mSumY[p + w + 1] * r + 32768) >> 16);
-            out->u[c] = (uint8_t)((mSumU[c] * r + 32768) >> 16);
-            out->v[c] = (uint8_t)((mSumV[c] * r + 32768) >> 16);
+    parallelFor(ch, [&](int c0, int c1) {
+        for (int cy = c0; cy < c1; cy++) {
+            const size_t p = (size_t)(2 * cy) * w, j = (size_t)cy * cw;
+            averageBlocks<2>(&mSumY[p], &mCount[j], cw, &out->y[p]);
+            averageBlocks<2>(&mSumY[p + w], &mCount[j], cw, &out->y[p + w]);
+            averageBlocks<1>(&mSumU[j], &mCount[j], cw, &out->u[j]);
+            averageBlocks<1>(&mSumV[j], &mCount[j], cw, &out->v[j]);
         }
-    }
-    mSumY = std::vector<uint16_t>();
-    mSumU = std::vector<uint16_t>();
-    mSumV = std::vector<uint16_t>();
-    mCount = std::vector<uint8_t>();
+    });
+    mSumY = Buffer<uint16_t>();
+    mSumU = Buffer<uint16_t>();
+    mSumV = Buffer<uint16_t>();
+    mCount = Buffer<uint8_t>();
     mRef = Frame();
     mFrames = 0;
 
     /* Chroma noise (the red/green blotches of dark areas), then the luma blotches. */
     smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA);
     denoiseLuma(out, NIGHT_NR);
-    /* A light white balance, then open up the shadows. */
-    neutralizeCast(out, NIGHT_WB, nullptr, nullptr);
-    nightToneMap(out, NIGHT_LIFT);
+    if (night) {
+        /* A light white balance, then open up the shadows. */
+        neutralizeCast(out, NIGHT_WB, nullptr, nullptr);
+        nightToneMap(out, NIGHT_LIFT);
+    }
     return used;
 }
 
 void smoothChroma(Frame *img, int radius, double sigma) {
     /*
      * Cross-bilateral smoothing of U and V at chroma resolution, guided by the
-     * luma of each 2x2 block, so colour doesn't bleed across edges. Separable,
-     * 32-bit (taps <= 256, values <= 255, radius <= 16).
+     * luma of each 2x2 block, so colour doesn't bleed across edges. Separable:
+     * along the rows into a copy, then down the columns back into the image.
      */
     const int w = img->width, cw = w / 2, ch = img->height / 2;
-    radius = clampi(radius, 1, 16);
-    std::vector<uint8_t> guide((size_t)cw * ch);
-    for (int cy = 0; cy < ch; cy++)
-        for (int cx = 0; cx < cw; cx++) {
-            size_t p = (size_t)(2 * cy) * w + 2 * cx;
-            guide[(size_t)cy * cw + cx] =
-                    (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
+    if (cw < 8 || ch < 1)
+        return;
+    radius = clampi(radius, 1, MAX_RADIUS);
+    const int taps = 2 * radius + 1;
+    const Range8 range(sigma);
+    Buffer<uint8_t> guide((size_t)cw * ch), tu((size_t)cw * ch), tv((size_t)cw * ch);
+    parallelFor(ch, [&](int y0, int y1) {
+        Buffer<uint8_t> pad(3 * (size_t)(cw + 2 * radius));
+        uint8_t *pg = pad.data(), *pu = pg + cw + 2 * radius, *pv = pu + cw + 2 * radius;
+        const uint8_t *g[2 * MAX_RADIUS + 1], *u[2 * MAX_RADIUS + 1], *v[2 * MAX_RADIUS + 1];
+        for (int k = 0; k < taps; k++) {
+            g[k] = pg + k;
+            u[k] = pu + k;
+            v[k] = pv + k;
         }
-    int range[256];
-    for (int d = 0; d < 256; d++)
-        range[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * sigma * sigma)) + 0.5);
-    std::vector<uint8_t> tu((size_t)cw * ch), tv((size_t)cw * ch);
-    for (int pass = 0; pass < 2; pass++) {
-        const uint8_t *su = pass ? tu.data() : img->u.data();
-        const uint8_t *sv = pass ? tv.data() : img->v.data();
-        uint8_t *du = pass ? img->u.data() : tu.data();
-        uint8_t *dv = pass ? img->v.data() : tv.data();
-        parallelFor(ch, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const size_t j = (size_t)y * cw;
+            const uint8_t *r0 = &img->y[(size_t)(2 * y) * w];
+            halveRows(r0, r0 + w, &guide[j], cw);
+            padRow(&guide[j], cw, radius, pg);
+            padRow(&img->u[j], cw, radius, pu);
+            padRow(&img->v[j], cw, radius, pv);
+            bilateralColour(g, u, v, taps, range, cw, &tu[j], &tv[j]);
+        }
+    });
+    parallelFor(ch, [&](int y0, int y1) {
+        Strip<uint8_t> sg, su, sv;
+        const uint8_t *g[2 * MAX_RADIUS + 1], *u[2 * MAX_RADIUS + 1], *v[2 * MAX_RADIUS + 1];
+        const int n = std::min(STRIP, cw);
+        auto load = [&](int x, int y) {
+            sg.load(guide.data(), cw, ch, x, n, y);
+            su.load(tu.data(), cw, ch, x, n, y);
+            sv.load(tv.data(), cw, ch, x, n, y);
+        };
+        for (int x = 0; x < cw; x += STRIP) {
+            x = std::min(x, cw - n);
+            for (int y = y0 - radius; y < y0 + radius; y++)
+                load(x, y);
             for (int y = y0; y < y1; y++) {
-                for (int x = 0; x < cw; x++) {
-                    size_t j = (size_t)y * cw + x;
-                    int g0 = guide[j];
-                    int32_t norm = 0, au = 0, av = 0;
-                    for (int k = -radius; k <= radius; k++) {
-                        size_t jj = pass ? (size_t)clampi(y + k, 0, ch - 1) * cw + x
-                                         : (size_t)y * cw + clampi(x + k, 0, cw - 1);
-                        int32_t wk = range[abs(g0 - guide[jj])];
-                        norm += wk;
-                        au += wk * su[jj];
-                        av += wk * sv[jj];
-                    }
-                    du[j] = (uint8_t)((au + norm / 2) / norm);
-                    dv[j] = (uint8_t)((av + norm / 2) / norm);
+                load(x, y + radius);
+                for (int k = 0; k < taps; k++) {
+                    g[k] = sg.row(y - radius + k);
+                    u[k] = su.row(y - radius + k);
+                    v[k] = sv.row(y - radius + k);
                 }
+                const size_t j = (size_t)y * cw + x;
+                bilateralColour(g, u, v, taps, range, n, &img->u[j], &img->v[j]);
             }
-        });
-    }
+        }
+    });
 }
 
 void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
     /* Grey-world estimate: mean chroma of midtone samples (every other one each way). */
     int64_t su = 0, sv = 0, sy = 0, n = 0;
-    for (int cy = 0; cy < ch; cy += 2)
-        for (int cx = 0; cx < cw; cx += 2) {
-            size_t p = (size_t)(2 * cy) * w + 2 * cx;
-            int g = (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
-            if (g < WB_LUMA_MIN || g > WB_LUMA_MAX)
-                continue;
-            size_t j = (size_t)cy * cw + cx;
-            su += img->u[j] - 128;
-            sv += img->v[j] - 128;
-            sy += g;
-            n++;
+    std::mutex lock;
+    parallelFor(ch / 2, [&](int c0, int c1) {
+        Buffer<uint8_t> luma(cw);
+        int64_t pu = 0, pv = 0, py = 0, pn = 0;
+        for (int cy = 2 * c0; cy < 2 * c1; cy += 2) {
+            const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(r0, r0 + w, luma.data(), cw);
+            const uint8_t *u = &img->u[(size_t)cy * cw], *v = &img->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx += 2) {
+                const int g = luma[cx];
+                if (g < WB_LUMA_MIN || g > WB_LUMA_MAX)
+                    continue;
+                pu += u[cx] - 128;
+                pv += v[cx] - 128;
+                py += g;
+                pn++;
+            }
         }
+        std::lock_guard<std::mutex> guard(lock);
+        su += pu;
+        sv += pv;
+        sy += py;
+        n += pn;
+    });
     if (castU) *castU = n ? (int)lround((double)su / n) : 0;
     if (castV) *castV = n ? (int)lround((double)sv / n) : 0;
     if (n < 1024 || strength <= 0)
@@ -619,14 +635,18 @@ void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
         int32_t d = s >= 0 ? (s + 128) >> 8 : -((-s + 128) >> 8);
         return (uint8_t)clampi(c + d, 0, 255);
     };
-    for (int cy = 0; cy < ch; cy++)
-        for (int cx = 0; cx < cw; cx++) {
-            size_t p = (size_t)(2 * cy) * w + 2 * cx;
-            int g = (img->y[p] + img->y[p + 1] + img->y[p + w] + img->y[p + w + 1] + 2) >> 2;
-            size_t j = (size_t)cy * cw + cx;
-            img->u[j] = apply(img->u[j], shiftU[g]);
-            img->v[j] = apply(img->v[j], shiftV[g]);
+    parallelFor(ch, [&](int c0, int c1) {
+        Buffer<uint8_t> luma(cw);
+        for (int cy = c0; cy < c1; cy++) {
+            const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(r0, r0 + w, luma.data(), cw);
+            uint8_t *u = &img->u[(size_t)cy * cw], *v = &img->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx++) {
+                u[cx] = apply(u[cx], shiftU[luma[cx]]);
+                v[cx] = apply(v[cx], shiftV[luma[cx]]);
+            }
         }
+    });
 }
 
 double estimateNoise(const Frame &img) {
@@ -672,15 +692,19 @@ namespace {
 double planeNoise(const uint16_t *p, int w, int h, int lo, int hi) {
     std::vector<uint32_t> hist(4 * 4096 + 1, 0);
     uint32_t n = 0;
-    for (int y = 1; y < h - 1; y += 2)
+    /* A few hundred thousand samples are enough for a median. */
+    const int ystep = std::max(2, h / 256);
+    for (int y = 1; y < h - 1; y += ystep) {
+        const uint16_t *r = p + (size_t)y * w, *up = r - w, *down = r + w;
         for (int x = 1; x < w - 1; x += 2) {
-            size_t j = (size_t)y * w + x;
-            if (p[j] < lo || p[j] > hi)
+            const int v = r[x];
+            if (v < lo || v > hi)
                 continue;
-            int d = abs(4 * p[j] - p[j - 1] - p[j + 1] - p[j - w] - p[j + w]);
+            const int d = abs(4 * v - r[x - 1] - r[x + 1] - up[x] - down[x]);
             hist[std::min(d, 4 * 4096)]++;
             n++;
         }
+    }
     if (n == 0)
         return 0;
     uint32_t half = n / 2, acc = 0;
@@ -697,98 +721,83 @@ double planeNoise(const uint16_t *p, int w, int h, int lo, int hi) {
  * Returns: nothing.
  */
 template <typename T>
-void downsum(const T *src, int w, int h, std::vector<uint16_t> *dst) {
+void downsum(const T *src, int w, int h, Buffer<uint16_t> *dst) {
     const int hw = w / 2, hh = h / 2;
     dst->resize((size_t)hw * hh);
-    for (int y = 0; y < hh; y++) {
-        const T *r0 = src + (size_t)(2 * y) * w, *r1 = r0 + w;
-        uint16_t *o = dst->data() + (size_t)y * hw;
-        for (int x = 0; x < hw; x++)
-            o[x] = (uint16_t)(r0[2 * x] + r0[2 * x + 1] + r1[2 * x] + r1[2 * x + 1]);
-    }
+    parallelFor(hh, [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++) {
+            const T *r0 = src + (size_t)(2 * y) * w;
+            sumRows(r0, r0 + w, dst->data() + (size_t)y * hw, hw);
+        }
+    });
 }
 
 /*
  * Brief: separable bilateral filter of a plane (rows, then columns): samples
  *        closer in value than about the range average out, edges stay.
- * Params: p - samples, filtered in place; w/h - size; radius - taps each way
- *         (<= 4); rangeSigma - range in sample units.
+ * Params: p - samples (up to 16383); w/h - size (w at least 8); rangeSigma - range in
+ *         sample units; dst - receives the filtered plane.
  * Returns: nothing.
  */
-void bilateralPlane(uint16_t *p, int w, int h, int radius, double rangeSigma) {
-    const int maxDiff = 4 * 4096;
-    std::vector<int32_t> range(maxDiff + 1);
-    for (int d = 0; d <= maxDiff; d++) {
-        double r = exp(-(double)d * d / (2.0 * rangeSigma * rangeSigma));
-        range[d] = (int32_t)(256.0 * r + 0.5);
-        if (range[d] == 0) {  /* beyond this, every weight is 0 */
-            std::fill(range.begin() + d, range.end(), 0);
-            break;
-        }
-    }
-    int32_t spatial[9];
+void bilateralPlane(const Buffer<uint16_t> &p, int w, int h, double rangeSigma, Buffer<uint16_t> *dst) {
+    const int radius = LUMA_NR_RADIUS, taps = 2 * radius + 1;
+    static_assert(LUMA_NR_RADIUS <= 3, "bilateralLuma() adds up 7 weights at most");
+    int16_t near[2 * LUMA_NR_RADIUS + 1];
     for (int k = -radius; k <= radius; k++)
-        spatial[k + radius] = (int32_t)(256.0 * exp(-(double)k * k / (2.0 * (radius / 1.5) * (radius / 1.5))) + 0.5);
-    std::vector<uint16_t> tmp((size_t)w * h);
-    for (int pass = 0; pass < 2; pass++) {
-        const uint16_t *src = pass ? tmp.data() : p;
-        uint16_t *dst = pass ? p : tmp.data();
-        parallelFor(h, [&](int y0, int y1) {
+        near[k + radius] = (int16_t)lround(4096.0 * exp(-(double)k * k / (2.0 * (radius / 1.5) * (radius / 1.5))));
+    const Range16 range(rangeSigma);
+    Buffer<uint16_t> tmp((size_t)w * h);
+    parallelFor(h, [&](int y0, int y1) {
+        Buffer<uint16_t> pad((size_t)w + 2 * radius);
+        const uint16_t *s[2 * LUMA_NR_RADIUS + 1];
+        for (int k = 0; k < taps; k++)
+            s[k] = pad.data() + k;
+        for (int y = y0; y < y1; y++) {
+            padRow(&p[(size_t)y * w], w, radius, pad.data());
+            bilateralLuma(s, near, taps, range, w, &tmp[(size_t)y * w]);
+        }
+    });
+    dst->resize((size_t)w * h);
+    parallelFor(h, [&](int y0, int y1) {
+        Strip<uint16_t> strip;
+        const uint16_t *s[2 * LUMA_NR_RADIUS + 1];
+        const int n = std::min(STRIP, w);
+        for (int x = 0; x < w; x += STRIP) {
+            x = std::min(x, w - n);
+            for (int y = y0 - radius; y < y0 + radius; y++)
+                strip.load(tmp.data(), w, h, x, n, y);
             for (int y = y0; y < y1; y++) {
-                for (int x = 0; x < w; x++) {
-                    size_t j = (size_t)y * w + x;
-                    int c = src[j];
-                    /* 32-bit: weights <= 256, values <= 16380, 9 taps */
-                    int32_t norm = 0, acc = 0;
-                    for (int k = -radius; k <= radius; k++) {
-                        size_t jj = pass ? (size_t)clampi(y + k, 0, h - 1) * w + x
-                                         : (size_t)y * w + clampi(x + k, 0, w - 1);
-                        int32_t wk = (spatial[k + radius] *
-                                      range[std::min(abs(c - src[jj]), maxDiff)]) >> 8;
-                        norm += wk;
-                        acc += wk * src[jj];
-                    }
-                    dst[j] = norm > 0 ? (uint16_t)((acc + norm / 2) / norm) : src[j];
-                }
+                strip.load(tmp.data(), w, h, x, n, y + radius);
+                for (int k = 0; k < taps; k++)
+                    s[k] = strip.row(y - radius + k);
+                bilateralLuma(s, near, taps, range, n, &(*dst)[(size_t)y * w + x]);
             }
-        });
-    }
+        }
+    });
 }
 
 /*
- * Brief: add a half-resolution correction to a plane, bilinearly upsampled
+ * Brief: add what a filter changed at half resolution to a plane, smoothly enlarged
  *        (weights 3/4 and 1/4 between half-resolution sample centres).
- * Params: full - the full-resolution samples (w x h, even), changed in place;
- *         delta - corrections at half resolution (w/2 x h/2); shift - the
- *         corrections are in units of 2^shift full-resolution units; maxv -
- *         largest valid sample value (results are clamped to [0, maxv]).
+ * Params: full - the plane (w x h, even); filtered/orig - the half-resolution plane (sums
+ *         of 2x2 samples) after and before the filter; dst - receives the plane (may be full).
  * Returns: nothing.
  */
 template <typename T>
-void addUpsampled(T *full, int w, int h, const std::vector<int32_t> &delta, int shift, int maxv) {
+void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered, const Buffer<uint16_t> &orig, T *dst) {
     const int hw = w / 2, hh = h / 2;
-    const int total = shift + 4;  /* the 3/1 weights add 16x */
-    const int32_t half = 1 << (total - 1);
     parallelFor(h, [&](int y0, int y1) {
+        std::vector<int16_t> col((size_t)hw + 2);
         for (int y = y0; y < y1; y++) {
             /*
              * Full row y lies between half rows: even y = 2i at i - 1/4 (row i weighs
              * 3, row i - 1 weighs 1), odd y = 2i + 1 at i + 1/4 (row i 3, row i + 1 1).
              */
-            const int iy = std::min(y / 2, hh - 1);
-            const int b = iy;                                                    /* weight 3 */
-            const int a = (y & 1) ? std::min(iy + 1, hh - 1) : std::max(iy - 1, 0);  /* 1 */
-            const int32_t *ra = &delta[(size_t)a * hw], *rb = &delta[(size_t)b * hw];
-            T *o = full + (size_t)y * w;
-            for (int x = 0; x < w; x++) {
-                int i = std::min(x / 2, hw - 1);
-                int i1 = (x & 1) ? std::min(i + 1, hw - 1) : std::max(i - 1, 0);
-                int32_t col3 = ra[i] + 3 * rb[i];      /* weight 3 column */
-                int32_t col1 = ra[i1] + 3 * rb[i1];    /* weight 1 column */
-                int32_t v = 3 * col3 + col1;
-                int32_t d = v >= 0 ? (v + half) >> total : -((-v + half) >> total);
-                o[x] = (T)clampi(o[x] + d, 0, maxv);
-            }
+            const int near = std::min(y / 2, hh - 1);
+            const int far = (y & 1) ? std::min(near + 1, hh - 1) : std::max(near - 1, 0);
+            const size_t a = (size_t)near * hw, b = (size_t)far * hw;
+            addUpsampledRow(full + (size_t)y * w, &filtered[a], &orig[a], &filtered[b], &orig[b], hw, col.data(),
+                            dst + (size_t)y * w);
         }
     });
 }
@@ -805,31 +814,28 @@ void denoiseLuma(Frame *img, double strength) {
      * and only the changes are added back, upsampled: blotches flatten while
      * fine detail, edges and texture stronger than the noise stay as they were.
      */
-    if (strength <= 0 || img->width < 16 || img->height < 16)
+    if (strength <= 0 || img->width < 64 || img->height < 64)
         return;
     /* Rows past the last multiple of 4 (e.g. 2322-line pictures) are left as they are. */
     const int w = img->width, h = img->height & ~3;
     const int lw1 = w / 2, h1 = h / 2, lw2 = lw1 / 2, h2 = h1 / 2;
-    std::vector<uint16_t> l1, l2;
+    Buffer<uint16_t> l1, l2, f1, f2;
     downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
     downsum(l1.data(), lw1, h1, &l2);       /* level 2: quarter resolution, values x16 */
-    std::vector<uint16_t> f2 = l2;
-    double s2 = planeNoise(f2.data(), lw2, h2, 16 * 16, 16 * 235);
-    if (s2 > 0)
-        bilateralPlane(f2.data(), lw2, h2, LUMA_NR_RADIUS, strength * s2);
+    const double s2 = planeNoise(l2.data(), lw2, h2, 16 * 16, 16 * 235);
     /* Push the level-2 changes into level 1, then smooth level 1 itself. */
-    std::vector<int32_t> d2((size_t)lw2 * h2);
-    for (size_t j = 0; j < d2.size(); j++)
-        d2[j] = (int32_t)f2[j] - l2[j];
-    std::vector<uint16_t> f1 = l1;
-    addUpsampled(f1.data(), lw1, h1, d2, 2, 4 * 255);
-    double s1 = planeNoise(f1.data(), lw1, h1, 4 * 16, 4 * 235);
+    Buffer<uint16_t> m1;
+    if (s2 > 0) {
+        bilateralPlane(l2, lw2, h2, strength * s2, &f2);
+        m1.resize(l1.size());
+        addUpsampled(l1.data(), lw1, h1, f2, l2, m1.data());
+    }
+    const Buffer<uint16_t> &from = s2 > 0 ? m1 : l1;
+    const double s1 = planeNoise(from.data(), lw1, h1, 4 * 16, 4 * 235);
     if (s1 > 0)
-        bilateralPlane(f1.data(), lw1, h1, LUMA_NR_RADIUS, strength * s1);
-    std::vector<int32_t> d1((size_t)lw1 * h1);
-    for (size_t j = 0; j < d1.size(); j++)
-        d1[j] = (int32_t)f1[j] - l1[j];
-    addUpsampled(img->y.data(), w, h, d1, 2, 255);
+        bilateralPlane(from, lw1, h1, strength * s1, &f1);
+    if (s1 > 0 || s2 > 0)
+        addUpsampled(img->y.data(), w, h, s1 > 0 ? f1 : m1, l1, img->y.data());
 }
 
 void nightToneMap(Frame *img, double lift) {
@@ -837,24 +843,25 @@ void nightToneMap(Frame *img, double lift) {
     const int cw = w / 2, ch = h / 2;
     const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
     const size_t ln = (size_t)lw * lh;
+    if (lw < 8 || cw < 8)
+        return;
 
     /* Block luma (mean of 16 samples of each LOW x LOW block), as in fuse(). */
     const uint8_t *Y = img->y.data();
-    std::vector<uint8_t> guide(ln);
-    for (int by = 0; by < lh; by++) {
-        for (int bx = 0; bx < lw; bx++) {
-            int sum = 0;
-            for (int k = 0; k < 16; k++) {
-                int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
-                int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
-                sum += Y[(size_t)py * w + px];
+    Buffer<uint8_t> guide(ln);
+    parallelFor(lh, [&](int b0, int b1) {
+        for (int by = b0; by < b1; by++) {
+            for (int bx = 0; bx < lw; bx++) {
+                int sum = 0;
+                for (int k = 0; k < 16; k++) {
+                    int px = std::min(bx * LOW + (k & 3) * (LOW / 4) + LOW / 8, w - 1);
+                    int py = std::min(by * LOW + (k >> 2) * (LOW / 4) + LOW / 8, h - 1);
+                    sum += Y[(size_t)py * w + px];
+                }
+                guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
             }
-            guide[(size_t)by * lw + bx] = (uint8_t)(sum / 16);
         }
-    }
-    int rangeLut[256];
-    for (int d = 0; d < 256; d++)
-        rangeLut[d] = (int)(256.0 * exp(-(double)(d * d) / (2.0 * RANGE_SIGMA * RANGE_SIGMA)) + 0.5);
+    });
 
     /*
      * Surroundings of each block: its luma smoothed edge-aware (cross-bilateral,
@@ -862,90 +869,76 @@ void nightToneMap(Frame *img, double lift) {
      * borrow the brightness of the wall behind them, which would leave them dark
      * with a lit rim). Several passes widen the area.
      */
-    const int r = 7;
-    int spatial[2 * r + 1];
+    const int r = 7, taps = 2 * r + 1;
+    uint8_t near[2 * 7 + 1];
     for (int k = -r; k <= r; k++)
-        spatial[k + r] = (int)(256.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))) + 0.5);
-    std::vector<int32_t> base(guide.begin(), guide.end()), tmp(ln);
+        near[k + r] = (uint8_t)lround(255.0 * exp(-(double)(k * k) / (2.0 * (r / 2.0) * (r / 2.0))));
+    const Range8 range(RANGE_SIGMA);
+    Buffer<uint8_t> base(guide), tmp(ln);
     for (int pass = 0; pass < 2 * NIGHT_BASE_PASSES; pass++) {
         /* even passes: rows, from base into tmp; odd passes: columns, back into base */
         const bool cols = pass & 1;
-        const std::vector<int32_t> &src = cols ? tmp : base;
-        std::vector<int32_t> &dst = cols ? base : tmp;
-        for (int y = 0; y < lh; y++) {
-            for (int x = 0; x < lw; x++) {
-                size_t j = (size_t)y * lw + x;
-                int g0 = guide[j];
-                int32_t norm = 0, acc = 0;  /* taps <= 4096, values <= 255, 15 taps */
-                for (int k = -r; k <= r; k++) {
-                    int xx = cols ? x : clampi(x + k, 0, lw - 1);
-                    int yy = cols ? clampi(y + k, 0, lh - 1) : y;
-                    size_t jj = (size_t)yy * lw + xx;
-                    int32_t wk = (spatial[k + r] * rangeLut[abs(g0 - guide[jj])]) >> 4;
-                    norm += wk;
-                    acc += wk * src[jj];
+        const Buffer<uint8_t> &src = cols ? tmp : base;
+        Buffer<uint8_t> &dst = cols ? base : tmp;
+        parallelFor(lh, [&](int y0, int y1) {
+            const int n = lw + 2 * r;
+            Buffer<uint8_t> pad(2 * (size_t)n);
+            const uint8_t *g[2 * 7 + 1], *s[2 * 7 + 1];
+            for (int y = y0; y < y1; y++) {
+                if (!cols) {
+                    padRow(&guide[(size_t)y * lw], lw, r, pad.data());
+                    padRow(&src[(size_t)y * lw], lw, r, pad.data() + n);
                 }
-                dst[j] = norm > 0 ? (acc + norm / 2) / norm : src[j];
+                for (int k = 0; k < taps; k++) {
+                    const size_t row = (size_t)clampi(y + k - r, 0, lh - 1) * lw;
+                    g[k] = cols ? &guide[row] : pad.data() + k;
+                    s[k] = cols ? &src[row] : pad.data() + n + k;
+                }
+                bilateralNear(g, s, near, taps, range, lw, &dst[(size_t)y * lw]);
             }
-        }
-    }
-
-    /* Luma gain (8.8 fixed point) for each surroundings level, and its chroma gain. */
-    int32_t gainLut[256], chromaLut[256];
-    for (int b = 0; b < 256; b++) {
-        double x = b / 255.0;
-        double gain = std::min(1.0 + lift * (1.0 - x) * (1.0 - x) * (1.0 - x), NIGHT_MAX_GAIN);
-        gainLut[b] = (int32_t)(256.0 * gain + 0.5);
-        chromaLut[b] = (int32_t)(256.0 * std::min(sqrt(gain), NIGHT_CHROMA_MAX) + 0.5);
+        });
     }
 
     /*
      * Apply, 2x2 pixels (one chroma sample) at a time, with the surroundings
      * upsampled like fuse()'s weights (joint bilateral: the four nearest
      * blocks, by bilinear distance and by how close their luma is to these
-     * pixels'), so a gain never crosses a strong edge.
+     * pixels'), so a gain never crosses a strong edge. The gain of
+     * surroundings b (0..1) is 1 + lift * (1 - b)^3.
      */
+    const ShadowGain gain(std::min(lift, NIGHT_MAX_GAIN - 1.0), NIGHT_CHROMA_MAX);
     parallelFor(ch, [&](int c0, int c1) {
+        /* The four nearest blocks' luma and surroundings, for every chroma sample of a row. */
+        Buffer<uint8_t> nodes(8 * (size_t)cw), across(cw), luma(cw);
+        uint8_t *node[8];
+        for (int k = 0; k < 8; k++)
+            node[k] = nodes.data() + (size_t)k * cw;
+        for (int cx = 0; cx < cw; cx++) {
+            const int fx = ((2 * cx + 1) * 256) / LOW - 128;  /* block-grid column, x256 */
+            across[cx] = (uint8_t)(fx < 0 ? 0 : (fx & 255));
+        }
+        int have = -1;  /* the block rows node[] was filled for */
         for (int cy = c0; cy < c1; cy++) {
-            int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
-            int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
-            int ty = fy < 0 ? 0 : (fy & 255);
-            uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
-            uint8_t *y1 = y0 + w;
-            uint8_t *u = &img->u[(size_t)cy * cw];
-            uint8_t *v = &img->v[(size_t)cy * cw];
-            for (int cx = 0; cx < cw; cx++) {
-                int fx = ((2 * cx + 1) * 256) / LOW - 128;
-                int bx0 = clampi(fx >> 8, 0, lw - 1), bx1 = std::min(bx0 + 1, lw - 1);
-                int tx = fx < 0 ? 0 : (fx & 255);
-                int x0 = 2 * cx;
-                int g = (y0[x0] + y0[x0 + 1] + y1[x0] + y1[x0 + 1] + 2) >> 2;
-                const size_t node[4] = { (size_t)by0 * lw + bx0, (size_t)by0 * lw + bx1,
-                                         (size_t)by1 * lw + bx0, (size_t)by1 * lw + bx1 };
-                const int32_t bil[4] = { ((256 - tx) * (256 - ty)) >> 8, (tx * (256 - ty)) >> 8,
-                                         ((256 - tx) * ty) >> 8, (tx * ty) >> 8 };
-                int32_t wk[4], sumw = 0;
-                for (int k = 0; k < 4; k++) {
-                    wk[k] = bil[k] * rangeLut[abs(g - guide[node[k]])];
-                    sumw += wk[k];
+            const int fy = ((2 * cy + 1) * 256) / LOW - 128;  /* block-grid row, x256 */
+            const int by0 = clampi(fy >> 8, 0, lh - 1), by1 = std::min(by0 + 1, lh - 1);
+            const int ty = fy < 0 ? 0 : (fy & 255);
+            if (by0 != have) {
+                have = by0;
+                const uint8_t *from[4] = { &guide[(size_t)by0 * lw], &guide[(size_t)by1 * lw],
+                                           &base[(size_t)by0 * lw], &base[(size_t)by1 * lw] };
+                for (int cx = 0; cx < cw; cx++) {
+                    const int bx0 = clampi((((2 * cx + 1) * 256) / LOW - 128) >> 8, 0, lw - 1);
+                    const int bx1 = std::min(bx0 + 1, lw - 1);
+                    for (int k = 0; k < 4; k++) {
+                        node[2 * k][cx] = from[k][bx0];
+                        node[2 * k + 1][cx] = from[k][bx1];
+                    }
                 }
-                if (sumw < 64) {  /* no block resembles these pixels: plain bilinear */
-                    sumw = 0;
-                    for (int k = 0; k < 4; k++)
-                        sumw += (wk[k] = bil[k] << 8);
-                }
-                int32_t a = 0;  /* <= 4 * 65536 * 255 < 2^27 */
-                for (int k = 0; k < 4; k++)
-                    a += wk[k] * base[node[k]];
-                const int b = clampi((a + sumw / 2) / sumw, 0, 255);
-                const int32_t gy = gainLut[b], gc = chromaLut[b];
-                y0[x0] = (uint8_t)std::min((y0[x0] * gy + 128) >> 8, 255);
-                y0[x0 + 1] = (uint8_t)std::min((y0[x0 + 1] * gy + 128) >> 8, 255);
-                y1[x0] = (uint8_t)std::min((y1[x0] * gy + 128) >> 8, 255);
-                y1[x0 + 1] = (uint8_t)std::min((y1[x0 + 1] * gy + 128) >> 8, 255);
-                u[cx] = (uint8_t)clampi(128 + (((u[cx] - 128) * gc) >> 8), 0, 255);
-                v[cx] = (uint8_t)clampi(128 + (((v[cx] - 128) * gc) >> 8), 0, 255);
             }
+            uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(y0, y0 + w, luma.data(), cw);
+            brightenRow(luma.data(), node, across.data(), (uint8_t)ty, range, gain, cw, y0, y0 + w,
+                        &img->u[(size_t)cy * cw], &img->v[(size_t)cy * cw]);
         }
     });
 }
@@ -1313,18 +1306,25 @@ int exifOrientation(int rotation) {
 }
 
 /*
- * Brief: encode a Frame as a baseline 4:2:0 JPEG; markers() writes the
- *        segments that go right after SOI (EXIF and the like).
- * Params: img - the image; quality - 1..100; markers - called once with the
- *         compressor after jpeg_start_compress; jpeg - receives the file bytes.
+ * Brief: encode some rows of a Frame as a baseline 4:2:0 JPEG of their own.
+ * Params: img - the image; first/rows - which rows (first a multiple of 16); quality - 1..100;
+ *         restart - blocks of 16x16 pixels after which the coder starts afresh, 0 for never;
+ *         markers - called once with the compressor after jpeg_start_compress, or
+ *         empty; jpeg - receives the file bytes.
  * Returns: true on success.
  */
-bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compress_ptr)> &markers,
-                 std::vector<uint8_t> *jpeg) {
+bool encodeRows(const Frame &img, int first, int rows, int quality, unsigned restart,
+                const std::function<void(j_compress_ptr)> &markers, std::vector<uint8_t> *jpeg) {
     jpeg_compress_struct cinfo;
     JpegError jerr;
     unsigned char *buf = nullptr;
     unsigned long len = 0;
+    /*
+     * The encoder reads whole blocks. Rows whose width isn't a multiple of 16 are copied and
+     * filled up with their last pixel, or it would take pixels of the next row for that.
+     */
+    const int wide = alignUp(img.width, 16);
+    std::vector<uint8_t> pad(wide == img.width ? 0 : (size_t)wide * 24);
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpegErrorExit;
@@ -1336,7 +1336,7 @@ bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compr
     jpeg_create_compress(&cinfo);
     jpeg_mem_dest(&cinfo, &buf, &len);
     cinfo.image_width = img.width;
-    cinfo.image_height = img.height;
+    cinfo.image_height = rows;
     cinfo.input_components = 3;
     cinfo.in_color_space = JCS_YCbCr;
     jpeg_set_defaults(&cinfo);
@@ -1345,6 +1345,7 @@ bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compr
     cinfo.raw_data_in = TRUE;  /* planes are given already subsampled */
     cinfo.dct_method = JDCT_ISLOW;
     cinfo.write_JFIF_header = FALSE;
+    cinfo.restart_interval = restart;
     cinfo.comp_info[0].h_samp_factor = 2;
     cinfo.comp_info[0].v_samp_factor = 2;
     cinfo.comp_info[1].h_samp_factor = 1;
@@ -1352,19 +1353,28 @@ bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compr
     cinfo.comp_info[2].h_samp_factor = 1;
     cinfo.comp_info[2].v_samp_factor = 1;
     jpeg_start_compress(&cinfo, TRUE);
-    markers(&cinfo);
+    if (markers)
+        markers(&cinfo);
 
     const int cw = img.width / 2;
     JSAMPROW yrows[16], urows[8], vrows[8];
     JSAMPARRAY planes[3] = { yrows, urows, vrows };
+    auto row = [&](const uint8_t *src, int n, int slot) {
+        if (pad.empty())
+            return (JSAMPROW)src;
+        uint8_t *d = &pad[(size_t)slot];
+        padRow(src, n, 0, d);
+        memset(d + n, src[n - 1], (n == cw ? wide / 2 : wide) - n);
+        return (JSAMPROW)d;
+    };
     while (cinfo.next_scanline < cinfo.image_height) {
-        int y0 = cinfo.next_scanline;
+        const int y0 = first + cinfo.next_scanline;
         for (int k = 0; k < 16; k++)
-            yrows[k] = (JSAMPROW)&img.y[(size_t)std::min(y0 + k, img.height - 1) * img.width];
+            yrows[k] = row(&img.y[(size_t)std::min(y0 + k, img.height - 1) * img.width], img.width, k * wide);
         for (int k = 0; k < 8; k++) {
-            size_t row = (size_t)std::min(y0 / 2 + k, img.height / 2 - 1) * cw;
-            urows[k] = (JSAMPROW)&img.u[row];
-            vrows[k] = (JSAMPROW)&img.v[row];
+            const size_t at = (size_t)std::min(y0 / 2 + k, img.height / 2 - 1) * cw;
+            urows[k] = row(&img.u[at], cw, 16 * wide + k * (wide / 2));
+            vrows[k] = row(&img.v[at], cw, 20 * wide + k * (wide / 2));
         }
         jpeg_write_raw_data(&cinfo, planes, 16);
     }
@@ -1375,7 +1385,80 @@ bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compr
     return true;
 }
 
-/* One EXIF (TIFF) directory entry: tag, type (2 ASCII, 3 SHORT, 4 LONG), count, value bytes. */
+/*
+ * Brief: find the parts of a JPEG written by encodeRows().
+ * Params: j - the file; height - receives where its height is written; scan - receives
+ *         where the coded picture starts.
+ * Returns: false if it isn't one.
+ */
+bool jpegParts(const std::vector<uint8_t> &j, size_t *height, size_t *scan) {
+    *height = 0;
+    size_t p = 2;
+    while (p + 4 <= j.size() && j[p] == 0xFF) {
+        const uint8_t m = j[p + 1];
+        const size_t len = ((size_t)j[p + 2] << 8) | j[p + 3];
+        if (m == 0xC0)
+            *height = p + 5;
+        p += 2 + len;
+        if (m == 0xDA) {
+            *scan = p;
+            return *height && p + 2 <= j.size() && j[j.size() - 2] == 0xFF && j[j.size() - 1] == 0xD9;
+        }
+    }
+    return false;
+}
+
+/*
+ * Brief: encode a Frame as a baseline 4:2:0 JPEG; markers() writes the
+ *        segments that go right after SOI (EXIF and the like).
+ *
+ *        Every core encodes a part of the picture as if it were a picture of its own. JPEG
+ *        has restart markers, places where a decoder starts afresh, so the coded parts can
+ *        be put behind each other with such a marker in between.
+ * Params: img - the image; quality - 1..100; markers - called once with the
+ *         compressor after jpeg_start_compress; jpeg - receives the file bytes.
+ * Returns: true on success.
+ */
+bool encodeFrame(const Frame &img, int quality, const std::function<void(j_compress_ptr)> &markers,
+                 std::vector<uint8_t> *jpeg) {
+    const int blockRows = (img.height + 15) / 16, across = (img.width + 15) / 16;
+    const int per = (blockRows + WORK_THREADS - 1) / WORK_THREADS;  /* rows of blocks per part */
+    const int parts = (blockRows + per - 1) / per;
+    if (blockRows < 32 || (int64_t)per * across > 65535)
+        return encodeRows(img, 0, img.height, quality, 0, markers, jpeg);
+
+    std::vector<uint8_t> part[WORK_THREADS];
+    bool ok[WORK_THREADS] = { false };
+    parallelFor(parts, [&](int a, int b) {
+        for (int i = a; i < b; i++) {
+            const int first = i * per * 16;
+            ok[i] = encodeRows(img, first, std::min(per * 16, img.height - first), quality, per * across,
+                               i == 0 ? markers : nullptr, &part[i]);
+        }
+    }, 1);
+    size_t total = 0, height[WORK_THREADS], scan[WORK_THREADS];
+    for (int i = 0; i < parts; i++) {
+        if (!ok[i] || !jpegParts(part[i], &height[i], &scan[i]))
+            return false;
+        total += part[i].size();
+    }
+    /* The first part's header is the one of the whole picture, but for the height. */
+    part[0][height[0]] = (uint8_t)(img.height >> 8);
+    part[0][height[0] + 1] = (uint8_t)img.height;
+    jpeg->clear();
+    jpeg->reserve(total);
+    jpeg->insert(jpeg->end(), part[0].begin(), part[0].end() - 2);
+    for (int i = 1; i < parts; i++) {
+        jpeg->push_back(0xFF);
+        jpeg->push_back((uint8_t)(0xD0 + ((i - 1) & 7)));
+        jpeg->insert(jpeg->end(), part[i].begin() + scan[i], part[i].end() - 2);
+    }
+    jpeg->push_back(0xFF);
+    jpeg->push_back(0xD9);
+    return true;
+}
+
+/* One EXIF (TIFF) directory entry: tag, type (1 BYTE, 2 ASCII, 3 SHORT, 4 LONG, 5 RATIONAL, 7 UNDEFINED, 10 SRATIONAL), count, value bytes. */
 struct IfdEntry {
     uint16_t tag;
     uint16_t type;
@@ -1384,8 +1467,8 @@ struct IfdEntry {
 };
 
 /*
- * Brief: make IFD entries of the three types used here.
- * Params: tag - EXIF tag; s / v - the value.
+ * Brief: make IFD entries of the types used here.
+ * Params: tag - EXIF tag; s / v / num / den - the value.
  * Returns: the entry.
  */
 IfdEntry asciiEntry(uint16_t tag, const std::string &s) {
@@ -1398,6 +1481,17 @@ IfdEntry shortEntry(uint16_t tag, uint16_t v) {
 }
 IfdEntry longEntry(uint16_t tag, uint32_t v) {
     return { tag, 4, 1, { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) } };
+}
+IfdEntry bytesEntry(uint16_t tag, uint16_t type, const std::vector<uint8_t> &v) {
+    return { tag, type, (uint32_t)v.size(), v };
+}
+IfdEntry rationalEntry(uint16_t tag, const std::vector<std::pair<int32_t, int32_t>> &v, bool sign = false) {
+    IfdEntry e = { tag, (uint16_t)(sign ? 10 : 5), (uint32_t)v.size(), {} };
+    for (const auto &r : v)
+        for (int32_t n : { r.first, r.second })
+            for (int i = 0; i < 4; i++)
+                e.value.push_back((uint8_t)((uint32_t)n >> (8 * i)));
+    return e;
 }
 
 /*
@@ -1478,8 +1572,8 @@ void shrinkFrame(const Frame &img, int tw, int th, Frame *out) {
 
 /*
  * Brief: build the APP1 EXIF payload of a merged shot: IFD0 (make, model,
- *        orientation, date and time, EXIF pointer), the EXIF IFD (original
- *        date and time, pixel size) and IFD1 with a JPEG thumbnail.
+ *        orientation, date and time), the EXIF IFD (exposure, lens, original date
+ *        and time, pixel size), the GPS IFD and IFD1 with a JPEG thumbnail.
  * Params: img - the image (for its size and the thumbnail); exif - the values.
  * Returns: the payload ("Exif\0\0" + TIFF).
  */
@@ -1493,20 +1587,78 @@ std::vector<uint8_t> buildExif(const Frame &img, const ExifInfo &exif) {
     ifd0.push_back(shortEntry(0x0112, (uint16_t)exifOrientation(exif.rotation)));
     if (!exif.dateTime.empty())
         ifd0.push_back(asciiEntry(0x0132, exif.dateTime));
+    const size_t exifAt = ifd0.size();
     ifd0.push_back(longEntry(0x8769, 0));  /* EXIF IFD pointer, patched below */
+    if (exif.location)
+        ifd0.push_back(longEntry(0x8825, 0));  /* GPS IFD pointer, patched below */
     std::vector<size_t> pos0;
     const size_t next0 = writeIfd(t, ifd0, &pos0);
 
-    put32(t, pos0.back(), (uint32_t)t.size());
+    /* Sorted by tag. Aperture and shutter speed are there twice, as such and in APEX units (powers of 2). */
+    put32(t, pos0[exifAt], (uint32_t)t.size());
     std::vector<IfdEntry> ifdExif;
+    if (exif.shutter > 0)
+        ifdExif.push_back(rationalEntry(0x829A, { { 1, exif.shutter } }));         /* ExposureTime */
+    if (exif.fNumber > 0)
+        ifdExif.push_back(rationalEntry(0x829D, { { exif.fNumber, 100 } }));       /* FNumber */
+    ifdExif.push_back(shortEntry(0x8822, 2));                                      /* ExposureProgram: normal */
+    if (exif.iso > 0)
+        ifdExif.push_back(shortEntry(0x8827, (uint16_t)std::min(exif.iso, 65535)));  /* ISO */
+    ifdExif.push_back(bytesEntry(0x9000, 7, { '0', '2', '2', '0' }));              /* ExifVersion */
     if (!exif.dateTime.empty()) {
         ifdExif.push_back(asciiEntry(0x9003, exif.dateTime));  /* DateTimeOriginal */
         ifdExif.push_back(asciiEntry(0x9004, exif.dateTime));  /* DateTimeDigitized */
     }
+    if (exif.shutter > 0)
+        ifdExif.push_back(rationalEntry(0x9201, { { (int32_t)lround(100 * log2(exif.shutter)), 100 } }, true));
+    if (exif.fNumber > 0)
+        ifdExif.push_back(rationalEntry(0x9202, { { (int32_t)lround(200 * log2(exif.fNumber / 100.0)), 100 } }));
+    ifdExif.push_back(rationalEntry(0x9204, { { exif.exposureBias, 10 } }, true));  /* ExposureBiasValue */
+    ifdExif.push_back(shortEntry(0x9209, exif.flash ? 1 : 0));                     /* Flash */
+    if (exif.focalLength > 0)
+        ifdExif.push_back(rationalEntry(0x920A, { { exif.focalLength, 100 } }));   /* FocalLength */
+    ifdExif.push_back(shortEntry(0xA001, 1));                                      /* ColorSpace: sRGB */
     ifdExif.push_back(longEntry(0xA002, (uint32_t)img.width));   /* PixelXDimension */
     ifdExif.push_back(longEntry(0xA003, (uint32_t)img.height));  /* PixelYDimension */
+    ifdExif.push_back(shortEntry(0xA402, 0));                                      /* ExposureMode: automatic */
+    ifdExif.push_back(shortEntry(0xA403, (uint16_t)exif.whiteBalance));            /* WhiteBalance */
+    if (exif.focalLength35 > 0)
+        ifdExif.push_back(shortEntry(0xA405, (uint16_t)exif.focalLength35));
     std::vector<size_t> posE;
     writeIfd(t, ifdExif, &posE);
+
+    if (exif.location) {
+        put32(t, pos0[exifAt + 1], (uint32_t)t.size());
+        /* degrees, minutes and seconds */
+        auto dms = [](double v) {
+            const int64_t s = llround(fabs(v) * 3600 * 10000);
+            return std::vector<std::pair<int32_t, int32_t>>{ { (int32_t)(s / 36000000), 1 },
+                    { (int32_t)(s / 600000 % 60), 1 }, { (int32_t)(s % 600000), 10000 } };
+        };
+        std::vector<IfdEntry> gps;
+        gps.push_back(bytesEntry(0x0000, 1, { 2, 2, 0, 0 }));                      /* GPSVersionID */
+        gps.push_back(asciiEntry(0x0001, exif.latitude < 0 ? "S" : "N"));
+        gps.push_back(rationalEntry(0x0002, dms(exif.latitude)));
+        gps.push_back(asciiEntry(0x0003, exif.longitude < 0 ? "W" : "E"));
+        gps.push_back(rationalEntry(0x0004, dms(exif.longitude)));
+        gps.push_back(bytesEntry(0x0005, 1, { (uint8_t)(exif.altitude < 0) }));    /* 1: below sea level */
+        gps.push_back(rationalEntry(0x0006, { { (int32_t)lround(fabs(exif.altitude) * 100), 100 } }));
+        struct tm utc;
+        const time_t when = (time_t)exif.gpsTime;
+        const bool dated = exif.gpsTime > 0 && gmtime_r(&when, &utc);
+        if (dated)
+            gps.push_back(rationalEntry(0x0007, { { utc.tm_hour, 1 }, { utc.tm_min, 1 }, { utc.tm_sec, 1 } }));
+        if (!exif.gpsMethod.empty()) {
+            std::vector<uint8_t> m = { 'A', 'S', 'C', 'I', 'I', 0, 0, 0 };
+            m.insert(m.end(), exif.gpsMethod.begin(), exif.gpsMethod.end());
+            gps.push_back(bytesEntry(0x001B, 7, m));                               /* GPSProcessingMethod */
+        }
+        char day[16];
+        if (dated && strftime(day, sizeof(day), "%Y:%m:%d", &utc))
+            gps.push_back(asciiEntry(0x001D, day));
+        std::vector<size_t> posG;
+        writeIfd(t, gps, &posG);
+    }
 
     if (exif.thumbnail && img.width >= 16 && img.height >= 16) {
         /* 512 pixels wide, same aspect, even height (the camera's own is 512x384) */
