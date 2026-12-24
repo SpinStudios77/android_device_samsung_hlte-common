@@ -318,4 +318,12 @@
     <integer name="config_pinnerWebviewPinBytes">0</integer>
     <integer name="config_pinnerMaxPinnedMemoryPercentage">1</integer>
 
+    <!-- Apps that need OpenGL ES 3.1, which our driver doesn't have, without saying so in their
+         manifest: they get ANGLE on our Vulkan driver. '*' stands for the rest of a name.
+         Minecraft: newer versions (seen with 1.26.52) only have shaders for 3.1 and show nothing but
+         black without it. -->
+    <string-array name="config_angleAllowList" translatable="false">
+        <item>com.mojang.*</item>
+    </string-array>
+
 </resources>
