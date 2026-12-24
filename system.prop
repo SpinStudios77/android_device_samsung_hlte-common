@@ -103,3 +103,6 @@ log.tag.mm-camera-img=S
 log.tag.mm-camera-intf=S
 log.tag.mm-camera-sensor=S
 log.tag.QCamera2HWI=W
+# Offer 4K videos to the camera app. It passes the encoder to the camera directly, others would draw
+# the pictures themselves and be too slow (see LegacyMetadataMapper)
+ro.camera.legacy_large_video_packages=org.lineageos.aperture

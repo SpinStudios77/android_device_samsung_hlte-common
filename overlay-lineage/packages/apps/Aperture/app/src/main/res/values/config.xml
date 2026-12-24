@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The camera delivers 4K at 30 frames per second at most. -->
+    <string-array name="config_additionalVideoConfigurations">
+        <item>0</item> <item>uhd</item> <item>-60</item>
+    </string-array>
+
+    <!-- 4K: the HAL has a stream of its own for videos, and the encoder reads it directly. -->
+    <string-array name="config_extraSupportedSurfaceCombinations">
+        <item>0=PRIV:PREVIEW,PRIV:MAXIMUM</item>
+    </string-array>
+</resources>
