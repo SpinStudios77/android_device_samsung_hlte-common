@@ -27,6 +27,9 @@ camera2.portability.force_api=1
 ro.livedisplay.night_light_hw=true
 # Same for Extra dim (reduce bright colors)
 ro.livedisplay.extra_dim_hw=true
+# KCAL keeps its values while the screen is off, so other ones than LiveDisplay's come from a kernel
+# manager: keep them instead of overwriting them whenever the screen turns on
+ro.livedisplay.adopt_hardware_colors=true
 
 # Dalvik heap
 dalvik.vm.heapstartsize=16m
