@@ -6,6 +6,10 @@
 
 # sysfs
 /sys/devices(/.*)?/input/input[2-4]/enabled             u:object_r:sysfs_hal_pwr:s0
+# Keys of the input devices, read by init (those in virtual are in msm8974-common)
+/sys/devices/(gpio_keys|onewire)\.[0-9]+/input/input[0-9]+/capabilities(/.*)?                  u:object_r:sysfs_input:s0
+/sys/devices/f99[0-9a-f]+\.i2c/i2c-[0-9]+/[0-9a-f-]+/input/input[0-9]+/capabilities(/.*)?      u:object_r:sysfs_input:s0
+/sys/devices/i2c\.[0-9]+/i2c-[0-9]+/[0-9a-f-]+(/max77803-muic)?/input/input[0-9]+/capabilities(/.*)?  u:object_r:sysfs_input:s0
 
 # Sensor Library
 /(vendor|system/vendor)/lib/libsensirion_h_2.so         u:object_r:vendor_sensor_lib_file:s0
