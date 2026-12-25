@@ -1,0 +1,3 @@
+# "Prevent accidental wake-up": PowerManagerService reads the proximity sensor's raw value to tell a
+# pocket from a hand that is only near (config_proximityCheckOnWakeRawNode)
+r_dir_file(system_server, sysfs_sensors)
