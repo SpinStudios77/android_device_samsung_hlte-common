@@ -326,4 +326,8 @@
         <item>com.mojang.*</item>
     </string-array>
 
+
+    <!-- Weak end of Night Light's slider, in Kelvin. AOSP's 4082 K still takes 28 % of the blue away,
+         4600 K takes 21 %. The strong end and all values in between stay as they are. -->
+    <integer name="config_nightDisplayColorTemperatureMax">4600</integer>
 </resources>
