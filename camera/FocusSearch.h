@@ -15,7 +15,8 @@
  *
  * It never leaves a good place without need: a new search first looks a few steps to both sides (PROBE), and only
  * follows the sharpness (CLIMB) if one side is better. The whole range is only searched (SWEEP) when the camera
- * starts and where nearby positions look alike, that is where the lens is far off or there is nothing to focus on.
+ * starts, where nearby positions look alike although there is something to see, and if the middle stays blurry while
+ * everything around it is sharp: then something is close to the camera.
  */
 class FocusSearch {
 public:
@@ -27,6 +28,14 @@ public:
     enum Status { CHANGED = 1, SEARCHING = 2, FOCUSED = 3, SEARCHING_ONCE = 32, FOUND_ONCE = 48, FAILED_ONCE = 64 };
     /* What it is doing. */
     enum Phase { WAIT, SWEEP, PROBE, CLIMB, SETTLE, WATCH };
+    /*
+     * What the exposure control saw of the same picture; it has a coarse look at things even if they are blurry.
+     * light: brightness, 0 if it isn't known. texture/around: how much there is to see in the middle (or at the
+     * tapped place) and around it, 0 for something plain, less than 0 if it isn't known.
+     */
+    struct View {
+        float light = 0, texture = -1, around = -1;
+    };
 
     /*
      * Brief: say how far the lens can go.
@@ -60,11 +69,16 @@ public:
 
     /*
      * Brief: take in one picture.
-     * Params: grid - its COLUMNS x ROWS sharpness values; seconds - time since the last picture.
+     * Params: grid - its COLUMNS x ROWS sharpness values; seconds - time since the last picture; view - see there.
      * Returns: where the lens should go, or KEEP.
      */
-    int picture(const uint32_t *grid, float seconds) {
-        const float f = measure(grid);
+    int picture(const uint32_t *grid, float seconds, const View &view) {
+        mView = view;
+        mRaw = measure(grid);
+        /* More light makes the same picture "sharper"; that must not look like a better lens position or another scene. */
+        const float dim = view.light > 0 ? powf(1000 / fmaxf(view.light, 20), LIGHT_POWER) : 1;
+        const float f = mRaw * dim;
+        mMiddle *= dim;
         const int before = mLens;
         if (seconds > 0.005f && seconds < 0.5f)
             mInterval += (seconds - mInterval) / 4;
@@ -120,6 +134,15 @@ private:
     static constexpr float SAME = 0.02f;    /* sharpness values that differ by less are the same */
     static constexpr float PLAIN = 1.06f;   /* at a peak or on its slope, PROBE_STEP makes more difference than that */
     static constexpr float NOTHING = 2e4f;  /* less sharpness than that is only noise: something black, a covered lens */
+    static constexpr float LIGHT_POWER = 1.16f;  /* the sharpness grows with that power of the brightness (measured) */
+    static constexpr float PLAIN_TEXTURE = 0.045f;  /* things with less texture than that are plain */
+    /* Something close: the middle is that much less sharp than what is around it, but has that much of its texture. */
+    static constexpr float CLOSE_SHARP = 0.4f, CLOSE_TEXTURE = 0.7f;
+    static constexpr float CLOSE_PEAK = 0.6f;   /* a closer peak is taken if it has that share of the highest one, */
+    static constexpr float CLOSE_VALLEY = 1.6f; /* and stands out that much from what lies between them */
+    static constexpr float DARK = 160;          /* places darker than that are mostly noise; */
+    static constexpr float DARK_PEAK = 2;       /* a peak must be that much higher than the lowest value there, */
+    static constexpr float WEAK = 4 * NOTHING;  /* and also where the sharpness is that low */
     static constexpr float BEND = 0.015f;   /* three values that bend more than that make a peak */
     static constexpr float RECHECK_SECONDS = 1.2f;  /* after a search, small changes have to wait that long */
     static const int ROUNDS = 3;            /* probe and climb at most that often */
@@ -131,17 +154,20 @@ private:
      * Returns: the sharpness.
      */
     float measure(const uint32_t *grid) {
-        float sum = 0, all = 0;
+        float sum = 0, all = 0, inside = 0, outside = 0;
         for (int y = 0; y < ROWS; y++)
             for (int x = 0; x < COLUMNS; x++) {
                 const float v = (float)grid[y * COLUMNS + x];
                 const bool middle = x >= 6 && x < 12 && y >= 5 && y < 9, around = x >= 3 && x < 15 && y >= 3 && y < 11;
                 sum += v * (middle ? 4 : around ? 1 : 0);
+                (middle ? inside : outside) += v;
                 all += v;
                 mShape[y * COLUMNS + x] = v;
             }
         for (float &s : mShape)
             s /= all + 1;
+        mMiddle = inside + 1;
+        mBlurryMiddle = inside / (6 * 4) < CLOSE_SHARP * outside / (CELLS - 6 * 4);
         return sum + 1;
     }
 
@@ -162,6 +188,15 @@ private:
 
     /* Brief: move the lens. Params: p - position, gets limited to the range. Returns: nothing. */
     void go(float p) { mLens = (int)lroundf(p < mLow ? mLow : p > mHigh ? mHigh : p); }
+
+    /*
+     * Brief: whether something close to the camera is in the middle and the lens looks past it.
+     * Params: none.
+     * Returns: true if so.
+     */
+    bool close() const {
+        return !mOnce && mBlurryMiddle && mView.around > 0 && mView.texture > PLAIN_TEXTURE && mView.texture > CLOSE_TEXTURE * mView.around;
+    }
 
     /* Brief: begin a phase. Params: p - which. Returns: nothing. */
     void enter(Phase p) {
@@ -231,16 +266,60 @@ private:
         return mAt[b] + fmaxf(x1 / 2, fminf(x2 / 2, x));
     }
 
-    /* Brief: search the whole range, from the far end. Params: none. Returns: nothing. */
+    /*
+     * Brief: search the whole range. When the camera starts, from the far end; else from where the lens is to the
+     *        close end, and only if nothing is there the rest.
+     * Params: none.
+     * Returns: nothing.
+     */
     void sweep() {
+        const int before = mPhase == PROBE ? mBase : mLens;     /* a probe has moved it a little */
         enter(SWEEP);
         clear();
+        mTop = 0;
         mSwept = true;
-        mNeedSweep = false;
         mSweeps++;
-        mBefore = mLens;
+        mBefore = before;
         mStep = mSlow ? SWEEP_STEP_SLOW : SWEEP_STEP;
-        go(mLow);
+        mFrom = mNeedSweep ? mLow : mLens;
+        mRest = false;
+        mNeedSweep = false;
+        go((float)mFrom);
+    }
+
+    /*
+     * Brief: the place to focus on among the samples of a sweep: the highest peak, or a closer one that is nearly as
+     *        high, as what is close is usually meant.
+     * Params: best - receives the highest sharpness; least - the lowest one.
+     * Returns: lens position.
+     */
+    float closest(float *best, float *least) {
+        const float p = peak(best, least);
+        int order[SAMPLES];
+        for (int i = 0; i < mCount; i++) {  /* sorted from far to close */
+            int k = i;
+            for (; k > 0 && mAt[order[k - 1]] > mAt[i]; k--)
+                order[k] = order[k - 1];
+            order[k] = i;
+        }
+        float valley = 1e30f;
+        int found = -1;
+        for (int k = 0; k < mCount; k++) {
+            const int i = order[k];
+            if (mAt[i] <= p + PEAK_WIDTH)
+                continue;
+            valley = fminf(valley, mValue[i]);
+            const float before = mValue[order[k - 1]], after = k + 1 < mCount ? mValue[order[k + 1]] : mValue[i];
+            if (mValue[i] >= before && mValue[i] > after && mValue[i] > CLOSE_PEAK * *best && mValue[i] > CLOSE_VALLEY * valley)
+                found = k;
+        }
+        if (found < 0)
+            return p;
+        /* The exact place between the neighbours, as in peak(). */
+        const int c = order[found], l = order[found - 1], r = found + 1 < mCount ? order[found + 1] : c;
+        const float y1 = logf(mValue[l] / mValue[c]), y2 = logf(mValue[r] / mValue[c]);
+        const float bend = y1 + y2;
+        return mAt[c] + (bend < -0.01f ? fmaxf(-0.5f, fminf(0.5f, (y1 - y2) / (2 * bend))) * mStep : 0);
     }
 
     /*
@@ -283,11 +362,12 @@ private:
         mCalm = calm ? mCalm + 1 : 0;
         if (mCalm < 2 && mInPhase < (mOnce ? 4 : 30))
             return;
-        if (f < NOTHING) {
+        const bool dark = mView.light > 0 && mView.light < DARK;
+        if (mRaw < NOTHING && (dark || mView.texture < 3 * PLAIN_TEXTURE)) {
             settle(mNeedSweep ? mFar + 12 : mLens, false);
             return;
         }
-        if (mNeedSweep)
+        if (mNeedSweep || close() || mRaw < NOTHING)    /* it can be seen, but it's blurry */
             sweep();
         else
             probe((float)mLens, (f + mLast) / 2);
@@ -297,17 +377,35 @@ private:
     void onSweep(float f, int at) {
         if (mInPhase <= DELAY) {    /* the pictures before the lens arrived */
             if (mInPhase == DELAY)
-                go(mLens + mStep);
+                go(mLens + (mRest ? -mStep : mStep));
             return;
         }
-        add(at, f);
+        /* The middle decides what is close; after a tap the values are those of the place anyway. */
+        add(at, mOnce ? f : mMiddle);
+        mTop = fmaxf(mTop, mRaw);
         float best, least;
-        const float p = peak(&best, &least);
-        const bool passed = f < 0.7f * best && at > p + 1.5f * mStep;
-        if (at < mHigh && !passed) {
-            go(mLens + mStep);
+        float p = peak(&best, &least);
+        const float now = mOnce ? f : mMiddle;
+        const bool passed = now < 0.7f * best && at > p + 1.5f * mStep;
+        if (!mRest) {
+            /* A peak right at the beginning can be the background, so look on behind it. */
+            const bool enough = passed && (mFrom == mLow ? now < 0.4f * best : p > mFrom + 0.5f * mStep);
+            if (at < mHigh && !enough) {
+                go(mLens + mStep);
+                return;
+            }
+            /* Close to the far end already, there is nothing to find beyond that a look to both sides didn't see. */
+            if (!enough && mFrom > mFar + 2.5f * mStep && (best < 1.5f * least || p < mFrom + 0.5f * mStep)) {
+                mRest = true;       /* nothing there: the other side, back towards the far end */
+                mInPhase = 0;
+                go((float)(mFrom - mStep));
+                return;
+            }
+        } else if (at > mLow && !(now < 0.7f * best && at < p - 1.5f * mStep)) {
+            go(mLens - mStep);
             return;
         }
+        p = closest(&best, &least);
         /* A real peak stands out from everything that isn't near it. */
         float far = 0;
         int count = 0;
@@ -317,7 +415,8 @@ private:
                 count++;
             }
         /* After a tap the lens is usually right already, and the brightness changes with the search. */
-        if (best < (mOnce ? 1.2f : 1.1f) * least || (count && far / count > (mOnce ? 0.88f : 0.92f) * best)) {
+        const bool weak = mView.light > 0 && (mView.light < DARK || mTop < WEAK);
+        if (best < (weak ? DARK_PEAK : mOnce ? 1.2f : 1.1f) * least || (count && far / count > (mOnce ? 0.88f : 0.92f) * best)) {
             /* Nothing to focus on. */
             settle(mReference > 0 || mOnce ? mBefore : mFar + 12, false);
             return;
@@ -361,13 +460,17 @@ private:
         if (fabsf(beside) < 1.3f * PROBE_STEP)
             p = mBase + beside;
         const bool peaked = here >= side * (1 - SAME) || fabsf(beside) < 1.3f * PROBE_STEP;
-        if (!mSwept && (best < least * PLAIN || (mOnce && !peaked))) {
-            /* Everything looks alike: the peak is far away, or there is nothing to see. After a tap sweeping is
-             * quicker than climbing. */
+        const bool plain = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
+        if (!mSwept && best < least * PLAIN && plain) {
+            settle((float)mBase, false);    /* something plain: searching would only make the picture jump */
+            return;
+        }
+        if (!mSwept && best < least * PLAIN) {
+            /* Everything looks alike: the peak is far away, or there is nothing to see. */
             sweep();
             return;
         }
-        if (peaked || mRound >= ROUNDS || mOnce) {
+        if (peaked || mRound >= ROUNDS || (mOnce && (mSwept || mRound > 1))) {
             if (!peaked && bend > BEND)     /* once: no second look, a good guess has to do */
                 p = mBase + (up > down ? 1.4f : -1.4f) * PROBE_STEP;
             settle(p);
@@ -424,7 +527,7 @@ private:
     /* Brief: stay until the scene has changed for a few pictures. Params: f - sharpness. Returns: nothing. */
     void onWatch(float f) {
         const float r = f / mReference;
-        if (mOnce || f < NOTHING)
+        if (mOnce || mRaw < NOTHING)
             return;
         const float d = distance(mShape, mReferenceShape);
         const bool changed = r < 0.75f || r > 1.33f || d > 0.45f;
@@ -440,8 +543,17 @@ private:
             wait();
             return;
         }
-        if (mCalm >= 5 || (mCalm >= 2 && d > 0.9f))     /* at once if it's another place, like one that was tapped */
+        if (mCalm >= 5 || (mCalm >= 2 && d > 0.9f)) {   /* at once if it's another place, like one that was tapped */
+            mLooked = false;
             wait();
+            return;
+        }
+        /* Something came close and the lens looks past it. If it wasn't found, don't try it over and over. */
+        mPast2 = close() && mResting >= 2 ? mPast2 + 1 : 0;
+        if (mPast2 >= 6 && !mLooked) {
+            mLooked = true;
+            wait();
+        }
     }
 
     int mLow = 0, mHigh = 0, mFar = 0, mLens = 0;
@@ -455,6 +567,13 @@ private:
     int mSweeps = 0, mRound = 0, mBefore = 0;
     int mCalm = 0;                          /* pictures in a row: calm, changed or worse, depending on the phase */
     int mMoved = 0, mResting = 0;           /* watching: pictures in a row that differ a bit from the first, or are calm */
+    View mView;
+    float mRaw = 0, mMiddle = 0;            /* sharpness with its brightness; of the middle only, without */
+    float mTop = 0;                         /* the highest mRaw of a sweep */
+    bool mBlurryMiddle = false, mLooked = false;
+    int mPast2 = 0;                         /* watching: pictures in a row with something close in the middle */
+    int mFrom = 0;                          /* where a sweep began, and whether it is at its second part */
+    bool mRest = false;
     float mLast = 1, mReference = 0;
     float mPast[HISTORY] = {};              /* sharpness of the last pictures */
     float mShape[CELLS] = {}, mLastShape[CELLS] = {}, mReferenceShape[CELLS] = {};

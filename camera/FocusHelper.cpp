@@ -62,6 +62,10 @@ const char *const NAMES[FUNCTIONS] = {
     "AF_Lib_Manual_Move", "AF_Lib_SetDefaultPosition", "AF_Lib_SoftLanding", "AF_PowerOn_Init", "AF_If_link",
 };
 
+/* The exposure helper of the camera modules this library is for, see ExposureHelper.cpp. */
+const char *const EXPOSURE_HELPERS[] = { "D13QS_libTsAe.so", "D13QL_libTsAe.so" };
+typedef bool (*ExposureView)(bool place, float *light, float *texture, float *around);
+
 /* What the helper knows about Samsung's library and the search. */
 struct State {
     void *library = nullptr;
@@ -73,6 +77,8 @@ struct State {
     FocusSearch search;
     double last = 0;                /* time of the last picture */
     int busy = -1;                  /* what BUSY_PROP says */
+    ExposureView view = nullptr;
+    bool looked = false;            /* for the exposure helper */
 } s;
 /*
  * Brief: load Samsung's library, once.
@@ -135,6 +141,25 @@ void range(int *far, int *near) {
     }
 }
 
+/*
+ * Brief: what the exposure control saw of the current picture.
+ * Params: none.
+ * Returns: that, or a view that says it isn't known.
+ */
+FocusSearch::View view() {
+    FocusSearch::View v;
+    for (const char *name : EXPOSURE_HELPERS) {
+        if (s.view || s.looked)
+            break;
+        void *library = dlopen(name, RTLD_NOW | RTLD_NOLOAD);
+        s.view = library ? (ExposureView)dlsym(library, "ExposureHelperView") : nullptr;
+    }
+    s.looked = true;
+    if (s.view && !s.view(s.mode == ONCE_TAPPED, &v.light, &v.texture, &v.around))
+        v = FocusSearch::View();
+    return v;
+}
+
 }  // namespace
 
 extern "C" {
@@ -155,7 +180,7 @@ int AF_Lib_Algorithm(int a, int b, int c, int d) {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = t.tv_sec + t.tv_nsec / 1e9;
-    const int to = s.search.picture((const uint32_t *)(s.table[STATISTICS] + GRID_OFFSET), (float)(now - s.last));
+    const int to = s.search.picture((const uint32_t *)(s.table[STATISTICS] + GRID_OFFSET), (float)(now - s.last), view());
     s.last = now;
     if (to != FocusSearch::KEEP)
         move(to);
@@ -183,6 +208,7 @@ int AF_Lib_Algorithm_Init(int a, int b, int c, int d) {
     if (mode < ONCE || mode > FOLLOW_OTHER)
         return r;
     s.ours = true;
+    s.looked = false;
     int far, near;
     range(&far, &near);
     const int lens = value(LENS);
