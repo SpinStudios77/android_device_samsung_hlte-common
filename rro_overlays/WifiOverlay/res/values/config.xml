@@ -7,4 +7,9 @@
 <resources>
     <!-- Default hotspot name (Wi-Fi adds "_" and four random digits). -->
     <string name="wifi_tether_configure_ssid_default" translatable="false">Galaxy Note 3</string>
+
+    <!-- The chip can be a hotspot on 5 GHz, on the channels without radar detection. -->
+    <bool name="config_wifi5ghzSupport" translatable="false">true</bool>
+    <bool name="config_wifiSoftap5ghzSupported" translatable="false">true</bool>
+    <string name="config_wifiSoftap5gChannelList" translatable="false">36-48</string>
 </resources>
