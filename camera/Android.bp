@@ -60,3 +60,45 @@ cc_library_shared {
     name: "D13QL_libTsAf",
     defaults: ["hlte_autofocus_defaults"],
 }
+
+// Exposure for the place that an app chooses. The camera program loads this file, named after the camera module, and it
+// loads Samsung's library for that module, which vendor/samsung/hlte-common installs under another name.
+cc_defaults {
+    name: "hlte_exposure_defaults",
+    vendor: true,
+    srcs: ["ExposureHelper.cpp"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libm",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_library_shared {
+    name: "C13QL_libTsAe",
+    defaults: ["hlte_exposure_defaults"],
+    cflags: ["-DREAL_LIBRARY=\"/system/vendor/lib/libTsAe_C13QL.so\""],
+}
+
+cc_library_shared {
+    name: "C13QS_libTsAe",
+    defaults: ["hlte_exposure_defaults"],
+    cflags: ["-DREAL_LIBRARY=\"/system/vendor/lib/libTsAe_C13QS.so\""],
+}
+
+cc_library_shared {
+    name: "D13QL_libTsAe",
+    defaults: ["hlte_exposure_defaults"],
+    cflags: ["-DREAL_LIBRARY=\"/system/vendor/lib/libTsAe_D13QL.so\""],
+}
+
+cc_library_shared {
+    name: "D13QS_libTsAe",
+    defaults: ["hlte_exposure_defaults"],
+    cflags: ["-DREAL_LIBRARY=\"/system/vendor/lib/libTsAe_D13QS.so\""],
+}

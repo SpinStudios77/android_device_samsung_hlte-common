@@ -60,6 +60,10 @@ PRODUCT_COPY_FILES += \
 # libsensorndkbridge provides the ALooper/ASensor NDK calls of libvdis
 # (vendor code cannot load libandroid.so)
 PRODUCT_PACKAGES += \
+    C13QL_libTsAe \
+    C13QS_libTsAe \
+    D13QL_libTsAe \
+    D13QS_libTsAe \
     D13QL_libTsAf \
     D13QS_libTsAf \
     libsensorndkbridge \

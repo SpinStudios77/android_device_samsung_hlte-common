@@ -67,6 +67,8 @@ static const char KEY_ZSL[] = "zsl";
 static const char KEY_METERING_HAL[] = "metering";
 static const char METERING_ALL[] = "matrix";
 static const char METERING_MIDDLE[] = "center";
+/* The place to expose for, for ExposureHelper.cpp: "x y", both from -1000 to 1000, or empty. */
+static const char METER_PLACE_PROP[] = "camera.meter.place";
 static const char NO_AREAS[] = "(0,0,0,0,0)";
 static const char ZSL_OFF[] = "off";
 static const char ZSL_ON[] = "on";
@@ -788,6 +790,23 @@ static bool place_chosen(CameraParameters &params, const char *key)
 }
 
 /**
+ * Tell ExposureHelper.cpp which place of the back camera's picture should be exposed well.
+ * @param area the app's metering area, or nullptr for the whole picture
+ */
+static void expose_for(const char *area)
+{
+    static std::string last = "?";
+    int left, top, right, bottom;
+    char place[32] = "";
+    if (area && sscanf(area, "(%d,%d,%d,%d", &left, &top, &right, &bottom) == 4)
+        snprintf(place, sizeof(place), "%d %d", (left + right) / 2, (top + bottom) / 2);
+    if (last == place)
+        return;
+    last = place;
+    property_set(METER_PLACE_PROP, place);
+}
+
+/**
  * Which kind of photo the app wants. If it wants the flash in any case, that is one photo with it instead of
  * a series. If only when it's dark, HDR and night mode do without it, that's what they are for; see
  * send_parameters().
@@ -831,12 +850,15 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
 
     /*
      * The HAL sets the exposure by the middle of the picture, unless told otherwise. If something black is
-     * there, or a lamp, the rest comes out far too bright or too dark. Now the whole picture counts, as
-     * long as the app didn't choose a place, like the one that was tapped.
+     * there, or a lamp, the rest comes out far too bright or too dark. Now the whole picture counts. A place
+     * that the app chose, like the one that was tapped, never gets to the exposure control; for the back
+     * camera ExposureHelper.cpp sees to it.
      */
     const bool place = place_chosen(params, CameraParameters::KEY_METERING_AREAS);
     if (params.get(KEY_METERING_HAL))
-        params.set(KEY_METERING_HAL, place ? METERING_MIDDLE : METERING_ALL);
+        params.set(KEY_METERING_HAL, place && id != 0 ? METERING_MIDDLE : METERING_ALL);
+    if (id == 0)
+        expose_for(place ? params.get(CameraParameters::KEY_METERING_AREAS) : nullptr);
     place_chosen(params, CameraParameters::KEY_FOCUS_AREAS);
 
     const char *flicker = params.get(CameraParameters::KEY_ANTIBANDING);
