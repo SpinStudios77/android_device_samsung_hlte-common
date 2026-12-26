@@ -237,6 +237,9 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 /* While a photo is taken: the time in ms (CLOCK_MONOTONIC) until which the lens must not move, else "0". At most HOLD_MS. */
 #define FOCUS_HOLD_PROP "camera.focus.hold"
 #define HOLD_MS 2500
+/* A focus is not cancelled in its first LATE_CANCEL_MS if a photo was given to the app less than PHOTO_END_MS ago. */
+#define LATE_CANCEL_MS 250
+#define PHOTO_END_MS 1500
 
 struct PhotoNr {
     std::mutex lock;
@@ -952,6 +955,21 @@ static void shot_join_worker()
         gShot.worker.join();
 }
 
+static std::atomic<int64_t> gPhotoGiven{-PHOTO_END_MS}; /* when the app got the last photo, see now_ms() */
+static int64_t gFocusBegan = -LATE_CANCEL_MS;           /* when the app asked for the focus last */
+
+/*
+ * Brief: the time.
+ * Params: none.
+ * Returns: milliseconds (CLOCK_MONOTONIC).
+ */
+static int64_t now_ms()
+{
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
 /*
  * Brief: tell the autofocus (FocusHelper.cpp) whether a photo is being taken. A lens that moves then makes it blurry, and the
  *        different exposures of a series would confuse the search.
@@ -960,10 +978,8 @@ static void shot_join_worker()
  */
 static void hold_focus(bool hold)
 {
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
     char until[PROPERTY_VALUE_MAX];
-    snprintf(until, sizeof(until), "%lld", hold ? t.tv_sec * 1000LL + t.tv_nsec / 1000000 + HOLD_MS : 0LL);
+    snprintf(until, sizeof(until), "%lld", hold ? (long long)now_ms() + HOLD_MS : 0LL);
     property_set(FOCUS_HOLD_PROP, until);
 }
 
@@ -1255,6 +1271,7 @@ static void shot_worker()
         return;
     }
     memcpy(mem->data, jpeg.data(), jpeg.size());
+    gPhotoGiven = now_ms();
     gUserDataCb(CAMERA_MSG_COMPRESSED_IMAGE, mem, 0, NULL, gUserCameraDevice);
     mem->release(mem);
 }
@@ -1438,6 +1455,7 @@ static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces)
     camera_memory_t *mem = gUserGetMemory(-1, send.size(), 1, gUserCameraDevice);
     if (mem && mem->data) {
         memcpy(mem->data, send.data(), send.size());
+        gPhotoGiven = now_ms();
         gUserDataCb(CAMERA_MSG_COMPRESSED_IMAGE, mem, 0, NULL, gUserCameraDevice);
     } else {
         ALOGE("Photo NR: no memory for the JPEG");
@@ -1591,8 +1609,19 @@ static void detect_low_light(struct camera_device *device, bool on)
 void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int index,
         camera_frame_metadata_t *metadata, void __attribute__((unused)) *user) {
     /* HDR / night burst frames go to the merge, regular photos to the noise reduction. */
-    if ((msg_type & CAMERA_MSG_COMPRESSED_IMAGE) && (shot_take_frame(data) || photo_nr_take(data)))
-        return;
+    if (msg_type & CAMERA_MSG_COMPRESSED_IMAGE) {
+        const bool kept = shot_take_frame(data) || photo_nr_take(data);
+        bool last;
+        {
+            std::lock_guard<std::mutex> lock(gShot.lock);
+            last = gShot.owed <= 0;
+        }
+        if (last)
+            hold_focus(false);  /* all pictures are taken, the lens may move again */
+        if (kept)
+            return;
+        gPhotoGiven = now_ms();
+    }
     if ((msg_type & CAMERA_MSG_PREVIEW_METADATA) && low_light_report(data))
         return;
     Callback callback;
@@ -2014,6 +2043,7 @@ int camera_auto_focus(struct camera_device * device)
         if (gSmart && !gFocusing && VENDOR_CALL(device, preview_enabled))
             set_burst(device, smart_wanted(&frames));
         gFocusing = true;
+        gFocusBegan = now_ms();
     }
     let_focus_settle(device);
     return VENDOR_CALL(device, auto_focus);
@@ -2027,8 +2057,18 @@ int camera_cancel_auto_focus(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
-    if (CAMERA_ID(device) == 0)
+    if (CAMERA_ID(device) == 0) {
+        /*
+         * After each photo the camera app lets go of the focus. If somebody taps on something right after a photo, that comes
+         * just after the new focus has begun, and nothing would happen on the tap.
+         */
+        const int64_t now = now_ms();
+        if (gFocusing && now - gFocusBegan < LATE_CANCEL_MS && now - gPhotoGiven < PHOTO_END_MS) {
+            ALOGI("the end of the photo doesn't cancel the new focus");
+            return 0;
+        }
         gFocusing = false;
+    }
     return VENDOR_CALL(device, cancel_auto_focus);
 }
 
