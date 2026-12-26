@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include <sys/system_properties.h>
+
 #include <log/log.h>
 
 #include "FocusSearch.h"
@@ -43,6 +45,12 @@ const int GRID_OFFSET = 0x5ea * 4 + 4;
 
 /* Lens positions for infinity and for the closest distance, if the camera module doesn't say. */
 const int USUAL_FAR = 163, USUAL_NEAR = 406;
+/*
+ * "1" while the search follows the scene and hasn't settled. The wrapper (CameraWrapper.cpp) waits for it before a
+ * photo: the camera program stops the lens where it is as soon as an app asks to hold the focus.
+ */
+const char BUSY_PROP[] = "camera.focus.busy";
+
 /* All functions of the library take four words at most. */
 typedef int (*Function)(int, int, int, int);
 
@@ -64,6 +72,7 @@ struct State {
     int mode = -1;                  /* what was asked for last */
     FocusSearch search;
     double last = 0;                /* time of the last picture */
+    int busy = -1;                  /* what BUSY_PROP says */
 } s;
 /*
  * Brief: load Samsung's library, once.
@@ -151,6 +160,11 @@ int AF_Lib_Algorithm(int a, int b, int c, int d) {
     if (to != FocusSearch::KEEP)
         move(to);
     value(STATUS) = s.search.status();
+    const int busy = s.mode >= FOLLOW_PHOTO && s.search.phase() != FocusSearch::WATCH;
+    if (busy != s.busy) {
+        s.busy = busy;
+        __system_property_set(BUSY_PROP, busy ? "1" : "0");
+    }
     return 0;
 }
 

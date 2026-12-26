@@ -121,6 +121,7 @@ private:
     static constexpr float PLAIN = 1.06f;   /* at a peak or on its slope, PROBE_STEP makes more difference than that */
     static constexpr float NOTHING = 2e4f;  /* less sharpness than that is only noise: something black, a covered lens */
     static constexpr float BEND = 0.015f;   /* three values that bend more than that make a peak */
+    static constexpr float RECHECK_SECONDS = 1.2f;  /* after a search, small changes have to wait that long */
     static const int ROUNDS = 3;            /* probe and climb at most that often */
     static const int SAMPLES = 64;
 
@@ -416,6 +417,8 @@ private:
         for (int i = 0; i < CELLS; i++)
             mReferenceShape[i] = mShape[i];
         enter(WATCH);
+        mMoved = 0;
+        mResting = 0;
     }
 
     /* Brief: stay until the scene has changed for a few pictures. Params: f - sharpness. Returns: nothing. */
@@ -426,6 +429,17 @@ private:
         const float d = distance(mShape, mReferenceShape);
         const bool changed = r < 0.75f || r > 1.33f || d > 0.45f;
         mCalm = changed ? mCalm + 1 : 0;
+        /*
+         * A little closer or farther only makes the picture a little blurry. So look again whenever something has
+         * changed a bit and the picture has come to rest, but not all the time.
+         */
+        mMoved = r < 0.95f || r > 1.06f || d > 0.15f ? mMoved + 1 : 0;
+        const bool rest = fabsf(f / mLast - 1) < 0.03f && distance(mShape, mLastShape) < 0.1f;
+        mResting = rest ? mResting + 1 : 0;
+        if (mMoved >= 6 && mResting >= 5 && mInPhase * mInterval > RECHECK_SECONDS) {
+            wait();
+            return;
+        }
         if (mCalm >= 5 || (mCalm >= 2 && d > 0.9f))     /* at once if it's another place, like one that was tapped */
             wait();
     }
@@ -440,6 +454,7 @@ private:
     bool mNeedSweep = false, mSwept = false, mOnce = false, mFound = false;
     int mSweeps = 0, mRound = 0, mBefore = 0;
     int mCalm = 0;                          /* pictures in a row: calm, changed or worse, depending on the phase */
+    int mMoved = 0, mResting = 0;           /* watching: pictures in a row that differ a bit from the first, or are calm */
     float mLast = 1, mReference = 0;
     float mPast[HISTORY] = {};              /* sharpness of the last pictures */
     float mShape[CELLS] = {}, mLastShape[CELLS] = {}, mReferenceShape[CELLS] = {};
