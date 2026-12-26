@@ -208,7 +208,7 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define BACK_F_NUMBER 220
 #define FRONT_F_NUMBER 245
 /* How long to wait for the next frame before merging what came. */
-#define SHOT_FRAME_WAIT_MS 4000
+#define SHOT_FRAME_WAIT_MS 2000
 
 /*
  * Noise reduction (HdrFusion denoiseLuma + smoothChroma) of regular photos and
@@ -583,6 +583,8 @@ static bool gSmart = false;     /* photos get the exposure program for dim light
 static bool gHdrSeries = false;    /* the HDR mode takes HDR_SERIES pictures, not the HAL's own three */
 static bool gNightSeries = false;  /* the night mode takes a series with a dark picture, too */
 static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
+/* What the app chose, if the HAL gets something else because of the flash; empty if not. Back camera. */
+static std::string gAppScene, gAppFlash;
 
 static char *camera_fixup_getparams(int id, const char *settings)
 {
@@ -651,6 +653,10 @@ static char *camera_fixup_getparams(int id, const char *settings)
             /* The HAL switches to yuv422sp for the burst; the app still gets a JPEG. */
             params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
         }
+        if (id == 0 && !gAppScene.empty())
+            params.set(CameraParameters::KEY_SCENE_MODE, gAppScene.c_str());
+        if (id == 0 && !gAppFlash.empty())
+            params.set(CameraParameters::KEY_FLASH_MODE, gAppFlash.c_str());
     }
 
     android::String8 strParams = params.flatten();
@@ -825,6 +831,24 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
     if (isVideo || id >= 2)
         want = SHOT_NORMAL;
+    /*
+     * A series and the flash don't go together: the HAL then delivers a picture less than it should and
+     * refuses the next photo. If the app wants the flash in any case, it gets one photo with it. If only
+     * when it's dark, HDR and night mode do without it, that's what they are for.
+     */
+    if (id == 0) {
+        const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+        gAppScene.clear();
+        gAppFlash.clear();
+        if (want != SHOT_NORMAL && flash && !strcmp(flash, CameraParameters::FLASH_MODE_ON)) {
+            gAppScene = want == SHOT_HDR ? SCENE_MODE_HDR : SCENE_MODE_NIGHT;
+            want = SHOT_NORMAL;
+        } else if (want != SHOT_NORMAL && flash && strcmp(flash, CameraParameters::FLASH_MODE_OFF) &&
+                strcmp(flash, CameraParameters::FLASH_MODE_TORCH)) {
+            gAppFlash = flash;
+            params.set(CameraParameters::KEY_FLASH_MODE, CameraParameters::FLASH_MODE_OFF);
+        }
+    }
     /* The HAL reads the list while it applies the parameters. */
     const bool series = set_exposures(id != 0 || isVideo ? 0 : want == SHOT_NIGHT ? NIGHT_SERIES :
                                       want == SHOT_HDR ? HDR_SERIES : gBurst ? SMART_FRAMES : 0);
@@ -2180,6 +2204,8 @@ static int camera_device_open(const hw_module_t* module, const char* name,
             gAppPreview.clear();
             gAppVideo.clear();
             gSteady = gSteadyOn = gSmart = gBurst = gAppMetadata = false;
+            gAppScene.clear();
+            gAppFlash.clear();
             gDetecting = false;
             gLowLight = 0;
         }
