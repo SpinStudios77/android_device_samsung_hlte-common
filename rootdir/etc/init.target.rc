@@ -545,9 +545,9 @@ service qcamerasvr /vendor/bin/mm-qcamera-daemon
     group camera system inet input graphics radio sdcard_rw sdcard_r media_rw shell log
 
 # The camera wrapper asks for this if the camera program is stuck, see rescue() in camera/CameraWrapper.cpp
-on property:camera.daemon.restart=1
+on property:vendor.camera.daemon.restart=1
     restart qcamerasvr
-    setprop camera.daemon.restart 0
+    setprop vendor.camera.daemon.restart 0
 
 service qseecomd /vendor/bin/qseecomd
    class core

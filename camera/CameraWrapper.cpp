@@ -248,7 +248,7 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 /* A focus is not cancelled in its first LATE_CANCEL_MS if a photo was given to the app less than PHOTO_END_MS ago. */
 #define LATE_CANCEL_MS 250
 /* "1" has init (init.target.rc) restart the camera program. It counts as stuck if no picture of a series came after STUCK_MS. */
-#define DAEMON_RESTART_PROP "camera.daemon.restart"
+#define DAEMON_RESTART_PROP "vendor.camera.daemon.restart"
 #define STUCK_MS 4000
 /* The HAL gives up on a call after 5 s without an answer. */
 #define NO_ANSWER_MS 4500

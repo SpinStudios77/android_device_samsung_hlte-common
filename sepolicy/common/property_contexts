@@ -1,0 +1,2 @@
+# The camera wrapper has init restart a stuck camera program with it
+vendor.camera.daemon.restart u:object_r:camera_prop:s0 exact bool

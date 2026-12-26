@@ -1,0 +1,2 @@
+# init.target.rc resets vendor.camera.daemon.restart after a restart of the camera program
+set_prop(vendor_init, camera_prop)
