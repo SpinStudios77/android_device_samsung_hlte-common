@@ -139,6 +139,16 @@ const int PATCH_RADIUS = 6;
 const int PATCH_PASSES = 2;
 const double PATCH_LUMA = 14.0;
 const double PATCH_COLOUR = 4.5;
+/*
+ * Near the sensor's limit (ISO 3200 and more) noise is stronger than these differences and would be taken for
+ * real ones. So they are at least that many times the noise of the blocks, but at most PATCH_WIDEST as large.
+ */
+const double PATCH_NOISE = 3.0;
+const double PATCH_WIDEST = 4.0;
+/* Colours are smoothed among samples whose luma differs by up to this many times the luma's noise. */
+const double CHROMA_NOISE = 3.0;
+/* Luma noise reduction gets stronger by NR_MORE for each level of noise above NR_FROM, at most by NR_MOST. */
+const double NR_FROM = 1.8, NR_MORE = 0.25, NR_MOST = 1.2;
 /* Night shots: luma noise reduction strength (in units of the measured noise). */
 const double NIGHT_NR = 1.5;
 /*
@@ -775,6 +785,7 @@ int NightMerger::finish(Frame *out, double lift, bool faces) {
 namespace {
 
 template <typename T> void downsum(const T *src, int w, int h, Buffer<uint16_t> *dst);  /* see below */
+template <typename T> double noiseOf(const T *plane, int w, int h, int white);            /* see below */
 
 /*
  * Brief: remove large faint colour patches: means of blocks of chroma samples are smoothed among
@@ -809,8 +820,13 @@ void smoothPatches(Frame *img) {
     float near[taps];
     for (int i = 0; i < taps; i++)
         near[i] = (float)exp(-0.5 * (i - PATCH_RADIUS) * (i - PATCH_RADIUS) / (PATCH_RADIUS / 1.8 * PATCH_RADIUS / 1.8));
+    const auto wide = [&](double least, double noise) {
+        return std::min(PATCH_WIDEST * least, std::max(least, PATCH_NOISE * noise));
+    };
+    const double wl = wide(PATCH_LUMA, noiseOf(sum[0].data(), bw, bh, 64 * 255) / 64);
+    const double wc = wide(PATCH_COLOUR, std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255), noiseOf(sum[2].data(), bw, bh, 16 * 255)) / 16);
     /* Weight by difference: Tukey's biweight, which is 0 at sqrt(5) times the value where a Gaussian's slope is steepest. */
-    const float luma = (float)(1 / (5 * PATCH_LUMA * PATCH_LUMA)), colour = (float)(1 / (5 * PATCH_COLOUR * PATCH_COLOUR));
+    const float luma = (float)(1 / (5 * wl * wl)), colour = (float)(1 / (5 * wc * wc));
     for (int pass = 0; pass < 2 * PATCH_PASSES; pass++) {
         /* even passes along the rows, odd ones down the columns */
         const bool down = pass & 1;
@@ -868,6 +884,11 @@ void smoothChroma(Frame *img, int radius, double sigma) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
     if (cw < 8 || ch < 1)
         return;
+    const double grain = noiseOf(img->y.data(), w, 2 * ch, 255) / 2;  /* of the guide, means of 4 samples */
+    if (CHROMA_NOISE * grain > sigma) {
+        radius = std::min(2 * radius, (int)lround(radius * CHROMA_NOISE * grain / sigma));
+        sigma = std::min(2 * sigma, CHROMA_NOISE * grain);
+    }
     radius = clampi(radius, 1, MAX_RADIUS);
     const int taps = 2 * radius + 1;
     const Range8 range(sigma);
@@ -1342,6 +1363,16 @@ void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered,
     });
 }
 
+/*
+ * Brief: how strong the noise of a plane is, see NoiseScale::measure().
+ * Params: plane - samples; w/h - size; white - the value of white (a multiple of 255).
+ * Returns: the standard deviation in units of the plane, 0 if there is nothing to measure.
+ */
+template <typename T> double noiseOf(const T *plane, int w, int h, int white) {
+    NoiseScale n;
+    return n.measure(plane, w, h, white) ? n.mean : 0;
+}
+
 }  // namespace
 
 void denoiseLuma(Frame *img, double strength) {
@@ -1364,6 +1395,7 @@ void denoiseLuma(Frame *img, double strength) {
     NoiseScale noise;  /* of the grain; what comes before the grain filter hardly changes that */
     if (!noise.measure(img->y.data(), w, h, 255))
         return;
+    strength += std::min(NR_MOST, NR_MORE * std::max(0.0, noise.mean - NR_FROM));
     {
         /* First the dark dots, before anything spreads them. */
         uint8_t even[64];
