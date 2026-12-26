@@ -180,6 +180,14 @@ static const char SHOT_MODE_NONE[] = "0";
 /* The same for the front camera: its photos show faces, and hair has to stay dark. */
 #define FRONT_LIFT 0.6
 #define PHOTO_WHITE_BALANCE 0.25
+/*
+ * The share of the orange that is taken away from what lamps light, see hdr::coolLamps(). Only the back camera in dim light: from
+ * LAMP_LIGHT_LEAST on, all of it from LAMP_LIGHT_MOST on. That is the ISO times the exposure in seconds: daylight has less than
+ * 3, a room by day about 6, a room with a lamp in the evening 15 to 130.
+ */
+#define PHOTO_LAMPS 0.4
+#define LAMP_LIGHT_LEAST 5.0
+#define LAMP_LIGHT_MOST 14.0
 /* How bright lamps and skies get, see hdr::fuse(): the HDR mode is there to hold them back. */
 #define HDR_PUNCH 0.0
 #define PHOTO_PUNCH 0.3
@@ -239,6 +247,11 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define HOLD_MS 2500
 /* A focus is not cancelled in its first LATE_CANCEL_MS if a photo was given to the app less than PHOTO_END_MS ago. */
 #define LATE_CANCEL_MS 250
+/* "1" has init (init.target.rc) restart the camera program. It counts as stuck if no picture of a series came after STUCK_MS. */
+#define DAEMON_RESTART_PROP "camera.daemon.restart"
+#define STUCK_MS 4000
+/* The HAL gives up on a call after 5 s without an answer. */
+#define NO_ANSWER_MS 4500
 #define PHOTO_END_MS 1500
 
 struct PhotoNr {
@@ -256,6 +269,7 @@ struct ShotCapture {
     std::condition_variable cond;
     ShotMode mode = SHOT_NORMAL; /* mode of the capture in progress */
     bool armed = false;      /* a capture is collecting frames */
+    int number = 0;          /* counts the captures, for shot_watch() */
     int expected = 0;        /* frames the HAL will send */
     int owed = 0;            /* HAL frames of this capture not seen yet (swallowed) */
     int series = 0;          /* all frames of a series with a dark one and unused ones, 0 for other captures */
@@ -971,6 +985,39 @@ static int64_t now_ms()
 }
 
 /*
+ * Brief: the camera program (mm-qcamera-daemon) is stuck. It doesn't recover from that, every later start of the camera would
+ *        fail until the phone is restarted. So have it restarted and end this service, too, as the HAL in it only knows the old
+ *        program. Android starts the service again, and apps get told that they have to open the camera anew.
+ * Params: why - for the log.
+ * Returns: nothing, ends the process.
+ */
+static void rescue(const char *why)
+{
+    static std::atomic<bool> begun{false};
+    if (begun.exchange(true))
+        return;
+    ALOGE("the camera program is stuck (%s), restarting it", why);
+    property_set(DAEMON_RESTART_PROP, "1");
+    usleep(300000);
+    _exit(1);
+}
+
+/*
+ * Brief: wait for the first picture of a series, in a thread of its own; if none comes, rescue().
+ * Params: number - gShot.number of that series.
+ * Returns: nothing.
+ */
+static void shot_watch(int number)
+{
+    std::unique_lock<std::mutex> lock(gShot.lock);
+    const bool ended = gShot.cond.wait_for(lock, std::chrono::milliseconds(STUCK_MS),
+            [number] { return gShot.number != number || gShot.received > 0 || !gShot.armed; });
+    lock.unlock();
+    if (!ended)
+        rescue("no picture came");
+}
+
+/*
  * Brief: tell the autofocus (FocusHelper.cpp) whether a photo is being taken. A lens that moves then makes it blurry, and the
  *        different exposures of a series would confuse the search.
  * Params: hold - true to keep the lens where it is.
@@ -1000,6 +1047,26 @@ static bool shot_next_frame(hdr::Frame *f)
     *f = std::move(gShot.frames.front());
     gShot.frames.pop_front();
     return true;
+}
+
+/*
+ * Brief: how much of the orange of lamps a photo should lose, by how dark the scene is.
+ * Params: vendor - the HAL's camera, still open.
+ * Returns: the strength for hdr::coolLamps(), 0 to PHOTO_LAMPS.
+ */
+static double lamp_strength(camera_device_t *vendor)
+{
+    char *now = vendor ? vendor->ops->get_parameters(vendor) : nullptr;
+    if (!now)
+        return 0;
+    CameraParameters params;
+    params.unflatten(android::String8(now));
+    vendor->ops->put_parameters(vendor, now);
+    const int iso = params.getInt("exif_iso"), shutter = params.getInt("exif_exptime");
+    if (iso <= 0 || shutter <= 0)
+        return 0;
+    const double light = (double)iso / shutter;
+    return PHOTO_LAMPS * std::max(0.0, std::min(1.0, (light - LAMP_LIGHT_LEAST) / (LAMP_LIGHT_MOST - LAMP_LIGHT_LEAST)));
 }
 
 /*
@@ -1140,6 +1207,8 @@ static void shot_worker()
         hdr::denoiseLuma(&result, HDR_NR_STRENGTH);
         hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA);
         hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
+        if (camera == 0)
+            hdr::coolLamps(&result, lamp_strength(vendor));
         if (alone)
             hdr::nightToneMap(&result, lift);
         hdr::naturalSkin(&result);
@@ -1211,6 +1280,8 @@ static void shot_worker()
             hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH);
             hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA);
             hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
+            if (camera == 0)
+                hdr::coolLamps(&result, lamp_strength(vendor));
             hdr::nightToneMap(&result, mode == SHOT_NIGHT ? NIGHT_LIFT : mode == SHOT_HDR ? HDR_LIFT : SMART_LIFT);
             hdr::naturalSkin(&result);
         }
@@ -1303,6 +1374,7 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.settings = fixed_set_params && fixed_set_params[id] ? fixed_set_params[id] : "";
     gShot.expected = frames;
     gShot.armed = true;
+    gShot.number++;
     gShot.series = mode == SHOT_SMART ? SMART_FRAMES : id != 0 ? 0 : mode == SHOT_NIGHT && gNightSeries ? NIGHT_SERIES :
                    mode == SHOT_HDR && gHdrSeries ? HDR_SERIES : 0;
     if (mode != SHOT_SMART && gShot.series)
@@ -1776,6 +1848,20 @@ int camera_msg_type_enabled(struct camera_device * device, int32_t msg_type)
     return VENDOR_CALL(device, msg_type_enabled, msg_type);
 }
 
+/*
+ * Brief: pass settings on to the HAL. If the camera program doesn't answer, rescue().
+ * Params: device - camera; settings - all of them, flattened.
+ * Returns: what the HAL returns.
+ */
+static int apply(struct camera_device *device, const char *settings)
+{
+    const int64_t begun = now_ms();
+    const int ret = VENDOR_CALL(device, set_parameters, settings);
+    if (ret != 0 && now_ms() - begun >= NO_ANSWER_MS)
+        rescue("no answer to settings");
+    return ret;
+}
+
 /**
  * Send parameters to the HAL.
  *
@@ -1794,7 +1880,7 @@ int camera_msg_type_enabled(struct camera_device * device, int32_t msg_type)
 static int send_parameters(struct camera_device *device, const char *settings, bool begin)
 {
     if (CAMERA_ID(device) != 0)
-        return VENDOR_CALL(device, set_parameters, settings);
+        return apply(device, settings);
 
     CameraParameters params;
     params.unflatten(android::String8(settings));
@@ -1803,12 +1889,12 @@ static int send_parameters(struct camera_device *device, const char *settings, b
             strcmp(flash, CameraParameters::FLASH_MODE_OFF) && strcmp(flash, CameraParameters::FLASH_MODE_TORCH);
     const bool steady = gSteadyOn && !begin;
     if (!dark && !steady)
-        return VENDOR_CALL(device, set_parameters, settings);
+        return apply(device, settings);
     if (dark)
         params.set(CameraParameters::KEY_FLASH_MODE, CameraParameters::FLASH_MODE_OFF);
     if (steady)
         params.remove(CameraParameters::KEY_VIDEO_STABILIZATION);
-    return VENDOR_CALL(device, set_parameters, params.flatten().c_str());
+    return apply(device, params.flatten().c_str());
 }
 
 /**
@@ -1901,6 +1987,12 @@ int camera_start_preview(struct camera_device * device)
     if (gSteady)
         send_parameters(device, fixed_set_params[0], true);
     int rv = VENDOR_CALL(device, start_preview);
+    if (rv != 0) {
+        usleep(200000);
+        rv = VENDOR_CALL(device, start_preview);
+        if (rv != 0)
+            rescue("the preview doesn't start");
+    }
     gSteadyOn = gSteady && rv == 0;
     detect_low_light(device, rv == 0 && gSmart);
     if (gSteadyOn)
@@ -2107,6 +2199,10 @@ int camera_take_picture(struct camera_device * device)
         hold_focus(false);
     if (mode != SHOT_NORMAL && ret)
         shot_disarm();
+    if (mode != SHOT_NORMAL && !ret) {
+        std::lock_guard<std::mutex> lock(gShot.lock);
+        std::thread(shot_watch, gShot.number).detach();
+    }
     if (mode == SHOT_SMART && ret)
         set_burst(device, false);
     if (mode == SHOT_NORMAL && ret) {

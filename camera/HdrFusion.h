@@ -209,6 +209,15 @@ void smoothChroma(Frame *img, int radius, double sigma);
 void neutralizeCast(Frame *img, double strength, int *castU, int *castV, bool faces = false);
 
 /*
+ * Brief: take a part of the orange away that lamps give a picture. neutralizeCast() goes by the average colour, and that says
+ *        little if something blue, like a screen, is in the picture, too. Here only the warm areas count, and only they change.
+ *        For dim light only: in daylight, orange things are really orange.
+ * Params: img - changed in place; strength - share of the warm areas' cast to take away, 0 to 1.
+ * Returns: the share that was taken away in the end, less if only a small part of the picture is warm.
+ */
+double coolLamps(Frame *img, double strength);
+
+/*
  * Brief: replace dead pixels of the sensor, which are dark in every picture, by what is around them.
  * Params: img - a picture in the sensor's full size, changed in place; at - their places, x and y.
  * Returns: nothing.

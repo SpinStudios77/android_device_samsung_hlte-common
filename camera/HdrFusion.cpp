@@ -113,6 +113,8 @@ const double SKIN_PALE = 0.4, SKIN_COLOUR = 20;
 const double WB_MAX_SHIFT = 12.0;
 const int WB_LUMA_MIN = 24;
 const int WB_LUMA_MAX = 235;
+/* coolLamps() begins if that share of the midtones is warm, and is at its full strength from the second one on. */
+const double WARM_LEAST = 0.15, WARM_ENOUGH = 0.35;
 /* Luma noise reduction (see denoiseLuma): filter radius at each (half and quarter) level. */
 const int LUMA_NR_RADIUS = 3;
 /*
@@ -1118,6 +1120,75 @@ void neutralizeCast(Frame *img, double strength, int *castU, int *castV, bool fa
             }
         }
     });
+}
+
+double coolLamps(Frame *img, double strength) {
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    /* The mean colour of the warm midtones (more red than blue), from every other sample each way, and how many there are. */
+    int64_t su = 0, sv = 0, sy = 0, warm = 0, all = 0;
+    std::mutex lock;
+    parallelFor(ch / 2, [&](int c0, int c1) {
+        Buffer<uint8_t> luma(cw);
+        int64_t pu = 0, pv = 0, py = 0, pn = 0, qn = 0;
+        for (int cy = 2 * c0; cy < 2 * c1; cy += 2) {
+            const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(r0, r0 + w, luma.data(), cw);
+            const uint8_t *u = &img->u[(size_t)cy * cw], *v = &img->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx += 2) {
+                const int g = luma[cx], a = u[cx] - 128, b = v[cx] - 128;
+                if (g < WB_LUMA_MIN || g > WB_LUMA_MAX)
+                    continue;
+                qn++;
+                if (16 * (b - a) <= g)
+                    continue;
+                pu += a;
+                pv += b;
+                py += g;
+                pn++;
+            }
+        }
+        std::lock_guard<std::mutex> guard(lock);
+        su += pu;
+        sv += pv;
+        sy += py;
+        warm += pn;
+        all += qn;
+    });
+    if (all < 1024 || warm == 0)
+        return 0;
+    strength *= smooth(WARM_LEAST, WARM_ENOUGH, (double)warm / all);
+    const double mu = (double)su / warm, mv = (double)sv / warm, my = (double)sy / warm, length = sqrt(mu * mu + mv * mv);
+    if (strength <= 0.01 || length < 2)
+        return 0;
+    /*
+     * Per luma: the shift, as a cast scales with brightness, and how far a sample has to be on the way to orange to get all of
+     * it (as a factor, 16.16). Neutral and blue samples don't move.
+     */
+    int32_t shiftU[256], shiftV[256], whole[256];
+    for (int g = 0; g < 256; g++) {
+        const double f = std::min(g / my, 1.5), top = g > WB_LUMA_MAX ? (255 - g) / (255.0 - WB_LUMA_MAX) : 1;
+        shiftU[g] = (int32_t)lround(-256 * strength * mu * f * top);
+        shiftV[g] = (int32_t)lround(-256 * strength * mv * f * top);
+        whole[g] = (int32_t)std::min(65536.0 * 16, 65536 / (length * std::max(f, 0.02)));
+    }
+    const int cu = (int)lround(256 * mu / length), cv = (int)lround(256 * mv / length);
+    parallelFor(ch, [&](int c0, int c1) {
+        Buffer<uint8_t> luma(cw);
+        for (int cy = c0; cy < c1; cy++) {
+            const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(r0, r0 + w, luma.data(), cw);
+            uint8_t *u = &img->u[(size_t)cy * cw], *v = &img->v[(size_t)cy * cw];
+            for (int cx = 0; cx < cw; cx++) {
+                const int g = luma[cx], a = u[cx] - 128, b = v[cx] - 128, own = (a * cu + b * cv) >> 8;
+                if (own <= 0)
+                    continue;
+                const int part = (int)std::min<int64_t>(256, ((int64_t)own * whole[g]) >> 8);
+                u[cx] = (uint8_t)clampi(u[cx] + ((shiftU[g] * part + 32768) >> 16), 0, 255);
+                v[cx] = (uint8_t)clampi(v[cx] + ((shiftV[g] * part + 32768) >> 16), 0, 255);
+            }
+        }
+    });
+    return strength;
 }
 
 double estimateNoise(const Frame &img) {
