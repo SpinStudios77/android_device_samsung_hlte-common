@@ -583,8 +583,8 @@ static bool gSmart = false;     /* photos get the exposure program for dim light
 static bool gHdrSeries = false;    /* the HDR mode takes HDR_SERIES pictures, not the HAL's own three */
 static bool gNightSeries = false;  /* the night mode takes a series with a dark picture, too */
 static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
-/* What the app chose, if the HAL gets something else because of the flash; empty if not. Back camera. */
-static std::string gAppScene, gAppFlash;
+static bool gFocusing = false;  /* the app has the back camera focus, or holds the focus */
+static std::string gAppScene;   /* the app's mode, if the HAL takes a normal photo instead, for the flash */
 
 static char *camera_fixup_getparams(int id, const char *settings)
 {
@@ -655,8 +655,11 @@ static char *camera_fixup_getparams(int id, const char *settings)
         }
         if (id == 0 && !gAppScene.empty())
             params.set(CameraParameters::KEY_SCENE_MODE, gAppScene.c_str());
-        if (id == 0 && !gAppFlash.empty())
-            params.set(CameraParameters::KEY_FLASH_MODE, gAppFlash.c_str());
+        /* The app's flash mode, see send_parameters(). */
+        CameraParameters app;
+        app.unflatten(android::String8(id == 0 ? gAppParams.c_str() : ""));
+        if (app.get(CameraParameters::KEY_FLASH_MODE))
+            params.set(CameraParameters::KEY_FLASH_MODE, app.get(CameraParameters::KEY_FLASH_MODE));
     }
 
     android::String8 strParams = params.flatten();
@@ -784,7 +787,38 @@ static bool place_chosen(CameraParameters &params, const char *key)
     return false;
 }
 
-char * camera_fixup_setparams(struct camera_device * device, const char * settings)
+/**
+ * Which kind of photo the app wants. If it wants the flash in any case, that is one photo with it instead of
+ * a series. If only when it's dark, HDR and night mode do without it, that's what they are for; see
+ * send_parameters().
+ * @param params the app's parameters
+ * @param id camera
+ * @param scene receives the app's mode if it gets a normal photo because of the flash, or ""
+ * @return kind of photo
+ */
+static ShotMode wanted_mode(const CameraParameters &params, int id, std::string *scene)
+{
+    const char *mode = params.get(CameraParameters::KEY_SCENE_MODE);
+    const char *hint = params.get(CameraParameters::KEY_RECORDING_HINT);
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    scene->clear();
+    if (id >= 2 || !mode || (hint && !strcmp(hint, "true")))
+        return SHOT_NORMAL;
+    const ShotMode want = !strcmp(mode, SCENE_MODE_HDR) ? SHOT_HDR : !strcmp(mode, SCENE_MODE_NIGHT) ? SHOT_NIGHT : SHOT_NORMAL;
+    if (id != 0 || want == SHOT_NORMAL || !flash || strcmp(flash, CameraParameters::FLASH_MODE_ON))
+        return want;
+    *scene = mode;
+    return SHOT_NORMAL;
+}
+
+/**
+ * Turn the app's parameters into those for the HAL, and tell the HAL which kind of photo comes next.
+ * @param device camera
+ * @param settings the app's parameters
+ * @param want kind of photo, from wanted_mode()
+ * @return parameters for send_parameters(), valid until the next call
+ */
+char * camera_fixup_setparams(struct camera_device * device, const char * settings, ShotMode want)
 {
     int id = CAMERA_ID(device);
     CameraParameters params;
@@ -822,33 +856,8 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
      * that the HAL's burst setup (done while applying them) sees it. Photos only.
      */
     const char *scene = params.get(CameraParameters::KEY_SCENE_MODE);
-    ShotMode want = SHOT_NORMAL;
-    if (scene && !strcmp(scene, SCENE_MODE_HDR))
-        want = SHOT_HDR;
-    else if (scene && !strcmp(scene, SCENE_MODE_NIGHT))
-        want = SHOT_NIGHT;
-    if (want != SHOT_NORMAL)
+    if (scene && (!strcmp(scene, SCENE_MODE_HDR) || !strcmp(scene, SCENE_MODE_NIGHT)))
         params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
-    if (isVideo || id >= 2)
-        want = SHOT_NORMAL;
-    /*
-     * A series and the flash don't go together: the HAL then delivers a picture less than it should and
-     * refuses the next photo. If the app wants the flash in any case, it gets one photo with it. If only
-     * when it's dark, HDR and night mode do without it, that's what they are for.
-     */
-    if (id == 0) {
-        const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
-        gAppScene.clear();
-        gAppFlash.clear();
-        if (want != SHOT_NORMAL && flash && !strcmp(flash, CameraParameters::FLASH_MODE_ON)) {
-            gAppScene = want == SHOT_HDR ? SCENE_MODE_HDR : SCENE_MODE_NIGHT;
-            want = SHOT_NORMAL;
-        } else if (want != SHOT_NORMAL && flash && strcmp(flash, CameraParameters::FLASH_MODE_OFF) &&
-                strcmp(flash, CameraParameters::FLASH_MODE_TORCH)) {
-            gAppFlash = flash;
-            params.set(CameraParameters::KEY_FLASH_MODE, CameraParameters::FLASH_MODE_OFF);
-        }
-    }
     /* The HAL reads the list while it applies the parameters. */
     const bool series = set_exposures(id != 0 || isVideo ? 0 : want == SHOT_NIGHT ? NIGHT_SERIES :
                                       want == SHOT_HDR ? HDR_SERIES : gBurst ? SMART_FRAMES : 0);
@@ -1697,7 +1706,12 @@ int camera_msg_type_enabled(struct camera_device * device, int32_t msg_type)
 }
 
 /**
- * Send parameters to the HAL. For the stabilizer they come twice, the way Samsung's app and media
+ * Send parameters to the HAL.
+ *
+ * A series of pictures and the flash don't go together: the HAL then sometimes delivers a picture less than
+ * it should, refuses the next photo, and the app hangs. So there is no flash while it is set up for a series.
+ *
+ * For the stabilizer they come twice, the way Samsung's app and media
  * recorder did it: before the preview starts, "video-stabilization" makes the HAL enlarge the
  * preview's and the video's picture. Once it runs, the key must be missing: "video-size" then
  * means the finished picture, which the HAL needs to know when the recording starts.
@@ -1708,12 +1722,21 @@ int camera_msg_type_enabled(struct camera_device * device, int32_t msg_type)
  */
 static int send_parameters(struct camera_device *device, const char *settings, bool begin)
 {
-    if (begin || CAMERA_ID(device) != 0 || !gSteadyOn)
+    if (CAMERA_ID(device) != 0)
         return VENDOR_CALL(device, set_parameters, settings);
 
     CameraParameters params;
     params.unflatten(android::String8(settings));
-    params.remove(CameraParameters::KEY_VIDEO_STABILIZATION);
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    const bool dark = (gBurst || gShotMode[0] != SHOT_NORMAL) && flash &&
+            strcmp(flash, CameraParameters::FLASH_MODE_OFF) && strcmp(flash, CameraParameters::FLASH_MODE_TORCH);
+    const bool steady = gSteadyOn && !begin;
+    if (!dark && !steady)
+        return VENDOR_CALL(device, set_parameters, settings);
+    if (dark)
+        params.set(CameraParameters::KEY_FLASH_MODE, CameraParameters::FLASH_MODE_OFF);
+    if (steady)
+        params.remove(CameraParameters::KEY_VIDEO_STABILIZATION);
     return VENDOR_CALL(device, set_parameters, params.flatten().c_str());
 }
 
@@ -1740,8 +1763,8 @@ static bool smart_wanted(int *frames)
 }
 
 /**
- * Let the HAL take several pictures for the next photo, or one again, see STEADY_PROP. It restarts
- * the preview for that.
+ * Let the HAL take several pictures for the next photo, or one again, see STEADY_PROP. The preview starts
+ * again for that. Left to itself, the HAL does it too fast and then hangs.
  * @param device the back camera
  * @param on several pictures
  * @return what it does now; not always what was wanted, see Quiet
@@ -1755,11 +1778,20 @@ static bool set_burst(struct camera_device *device, bool on)
         return gBurst;
     if (!set_exposures(on ? SMART_FRAMES : 0))
         return gBurst;  /* not the HAL we know */
+    const bool running = VENDOR_CALL(device, preview_enabled);
+    if (running)
+        VENDOR_CALL(device, stop_preview);
     gBurst = on;
     VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, on, 0);
     /* The HAL works out the number of pictures while it applies parameters. */
     if (fixed_set_params && fixed_set_params[0])
         send_parameters(device, fixed_set_params[0], false);
+    if (running) {
+        const int rv = VENDOR_CALL(device, start_preview);
+        ALOGI("%s for the next photo, preview: %d", on ? "a series" : "one picture", rv);
+        gDetecting = false;
+        detect_low_light(device, rv == 0 && gSmart);
+    }
     return on;
 }
 
@@ -1796,7 +1828,7 @@ void camera_stop_preview(struct camera_device * device)
 
     VENDOR_CALL(device, stop_preview);
     if (CAMERA_ID(device) == 0)
-        gSteadyOn = false;
+        gSteadyOn = gFocusing = false;
 }
 
 int camera_preview_enabled(struct camera_device * device)
@@ -1912,6 +1944,16 @@ int camera_auto_focus(struct camera_device * device)
         return -EINVAL;
 
 
+    if (CAMERA_ID(device) == 0) {
+        /*
+         * Apps focus before a photo with the flash. Decide now whether it is one picture or a series: once
+         * the HAL focuses, the preview can't start again, and the camera would hang.
+         */
+        int frames;
+        if (gSmart && !gFocusing && VENDOR_CALL(device, preview_enabled))
+            set_burst(device, smart_wanted(&frames));
+        gFocusing = true;
+    }
     let_focus_settle(device);
     return VENDOR_CALL(device, auto_focus);
 }
@@ -1924,6 +1966,8 @@ int camera_cancel_auto_focus(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
+    if (CAMERA_ID(device) == 0)
+        gFocusing = false;
     return VENDOR_CALL(device, cancel_auto_focus);
 }
 
@@ -1941,7 +1985,12 @@ int camera_take_picture(struct camera_device * device)
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     if (id == 0 && mode == SHOT_NORMAL) {
         /* The HAL is set up for a series since the preview started; changing that takes a third of a second. */
-        if (set_burst(device, smart_wanted(&frames)))
+        bool series = smart_wanted(&frames);
+        if (gFocusing && series != gBurst) {  /* too late, see camera_auto_focus() */
+            series = gBurst;
+            frames = DIM_FRAMES;
+        }
+        if (set_burst(device, series))
             mode = SHOT_SMART;
     }
     if (mode != SHOT_NORMAL)
@@ -1979,7 +2028,29 @@ int camera_set_parameters(struct camera_device * device, const char *params)
     if(!device)
         return -EINVAL;
 
-    const char *tmp = camera_fixup_setparams(device, params);
+    CameraParameters wish;
+    wish.unflatten(android::String8(params));
+    std::string scene;
+    ShotMode want = wanted_mode(wish, CAMERA_ID(device), &scene);
+    if (CAMERA_ID(device) == 0) {
+        gAppScene = scene;
+        if (want != gShotMode[0] && VENDOR_CALL(device, preview_enabled) && !VENDOR_CALL(device, recording_enabled)) {
+            /*
+             * The HAL would start the preview again by itself, but too fast: the photo then has the wrong
+             * format or never comes. If it can't be stopped now, the kind of photo stays for the moment.
+             */
+            Quiet quiet;
+            if (quiet.ok()) {
+                VENDOR_CALL(device, stop_preview);
+                gSteadyOn = gFocusing = false;
+                int ret = send_parameters(device, camera_fixup_setparams(device, params, want), true);
+                camera_start_preview(device);
+                return ret;
+            }
+            want = gShotMode[0];
+        }
+    }
+    const char *tmp = camera_fixup_setparams(device, params, want);
     if (CAMERA_ID(device) != 0 || gSteady == gSteadyOn || !VENDOR_CALL(device, preview_enabled) ||
             VENDOR_CALL(device, recording_enabled)) {
         int ret = send_parameters(device, tmp, false);
@@ -2204,8 +2275,9 @@ static int camera_device_open(const hw_module_t* module, const char* name,
             gAppPreview.clear();
             gAppVideo.clear();
             gSteady = gSteadyOn = gSmart = gBurst = gAppMetadata = false;
+            gFocusing = false;
             gAppScene.clear();
-            gAppFlash.clear();
+            gAppParams.clear();
             gDetecting = false;
             gLowLight = 0;
         }
