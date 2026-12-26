@@ -60,6 +60,8 @@ PRODUCT_COPY_FILES += \
 # libsensorndkbridge provides the ALooper/ASensor NDK calls of libvdis
 # (vendor code cannot load libandroid.so)
 PRODUCT_PACKAGES += \
+    D13QL_libTsAf \
+    D13QS_libTsAf \
     libsensorndkbridge \
     libshim_camera \
     libshim_sdk22

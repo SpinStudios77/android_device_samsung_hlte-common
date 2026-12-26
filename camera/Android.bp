@@ -12,6 +12,7 @@ cc_library_shared {
     srcs: [
         "CameraWrapper.cpp",
         "HdrFusion.cpp",
+        "VideoDenoise.cpp",
     ],
     header_libs: [
         "libnativebase_headers",
@@ -31,4 +32,31 @@ cc_library_shared {
         "liblog",
         "libutils",
     ],
+}
+
+// The continuous autofocus and tap to focus. The camera program loads this file, named after the camera module (Sony
+// or Samsung), and it loads Samsung's libTsAf.so for the rest.
+cc_defaults {
+    name: "hlte_autofocus_defaults",
+    vendor: true,
+    srcs: ["FocusHelper.cpp"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_library_shared {
+    name: "D13QS_libTsAf",
+    defaults: ["hlte_autofocus_defaults"],
+}
+
+cc_library_shared {
+    name: "D13QL_libTsAf",
+    defaults: ["hlte_autofocus_defaults"],
 }

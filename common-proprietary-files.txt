@@ -141,11 +141,9 @@ lib/C13QS_libTsAf.so:vendor/lib/C13QS_libTsAf.so
 lib/C13QS_libTs_J_Accm.so:vendor/lib/C13QS_libTs_J_Accm.so
 lib/C13QS_libTs_J_Awb.so:vendor/lib/C13QS_libTs_J_Awb.so
 lib/D13QL_libTsAe.so:vendor/lib/D13QL_libTsAe.so
-lib/D13QL_libTsAf.so:vendor/lib/D13QL_libTsAf.so
 lib/D13QL_libTs_J_Accm.so:vendor/lib/D13QL_libTs_J_Accm.so
 lib/D13QL_libTs_J_Awb.so:vendor/lib/D13QL_libTs_J_Awb.so
 lib/D13QS_libTsAe.so:vendor/lib/D13QS_libTsAe.so
-lib/D13QS_libTsAf.so:vendor/lib/D13QS_libTsAf.so
 lib/D13QS_libTs_J_Accm.so:vendor/lib/D13QS_libTs_J_Accm.so
 lib/D13QS_libTs_J_Awb.so:vendor/lib/D13QS_libTs_J_Awb.so
 lib/libchromatix_imx134_common.so:vendor/lib/libchromatix_imx134_common.so

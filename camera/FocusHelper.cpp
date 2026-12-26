@@ -1,0 +1,204 @@
+/*
+ * SPDX-FileCopyrightText: 2026 SpinStudios77
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/*
+ * Sits between the camera program (libmmcamera2_stats_algorithm.so, which loads "D13QS_libTsAf.so") and Samsung's
+ * autofocus library, and does the continuous autofocus itself (see FocusSearch.h).
+ *
+ * Samsung's library moves the lens through its whole range each time anything in the picture changes, even if that is
+ * only the light: the picture gets blurry for a second, and not always sharp again afterwards. Tapping
+ * on something works the same way. Everything else stays with Samsung's library.
+ */
+#define LOG_TAG "FocusHelper"
+
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+#include <log/log.h>
+
+#include "FocusSearch.h"
+
+namespace {
+
+/* The camera program uses a copy named after the camera module, which this library replaces; this one is the same. */
+const char REAL_LIBRARY[] = "/system/vendor/lib/libTsAf.so";
+
+/*
+ * What the camera program can ask for. The first three focus once: anywhere, on something close, on the place that was
+ * tapped. The next three follow the scene, while recording or not.
+ */
+enum { ONCE = 0, ONCE_CLOSE = 1, ONCE_TAPPED = 2, FOLLOW_PHOTO = 3, FOLLOW_VIDEO = 4, FOLLOW_OTHER = 5 };
+
+/* Places in the table of addresses the camera program gives, in words. */
+enum { CONTEXT = 0, STATISTICS = 1, LENS_DATA = 2, MODE = 11, STATUS = 12, LENS = 13 };
+/* Place of the function that moves the lens in the table of functions. */
+const int MOVE = 1;
+
+/* The sharpness values of a picture (FocusSearch::ROWS x COLUMNS words), that far into the statistics. */
+const int GRID_OFFSET = 0x5ea * 4 + 4;
+
+/* Lens positions for infinity and for the closest distance, if the camera module doesn't say. */
+const int USUAL_FAR = 163, USUAL_NEAR = 406;
+/* All functions of the library take four words at most. */
+typedef int (*Function)(int, int, int, int);
+
+/* The functions the camera program looks up. */
+enum { ALGORITHM, ALGORITHM_INIT, DEBUG, GET_POSITION, GET_STATUS, GET_VERSION, MANUAL_MOVE, SET_DEFAULT_POSITION, SOFT_LANDING,
+       POWER_ON_INIT, IF_LINK, FUNCTIONS };
+const char *const NAMES[FUNCTIONS] = {
+    "AF_Lib_Algorithm", "AF_Lib_Algorithm_Init", "AF_Lib_Debug", "AF_Lib_GetPosition", "AF_Lib_GetStatus", "AF_Lib_GetVersion",
+    "AF_Lib_Manual_Move", "AF_Lib_SetDefaultPosition", "AF_Lib_SoftLanding", "AF_PowerOn_Init", "AF_If_link",
+};
+
+/* What the helper knows about Samsung's library and the search. */
+struct State {
+    void *library = nullptr;
+    Function call[FUNCTIONS] = {};
+    uint32_t *functions = nullptr;  /* from the camera program */
+    uint32_t *table = nullptr;
+    bool ours = false;              /* the search below does the work */
+    int mode = -1;                  /* what was asked for last */
+    FocusSearch search;
+    double last = 0;                /* time of the last picture */
+} s;
+/*
+ * Brief: load Samsung's library, once.
+ * Params: none.
+ * Returns: true if it is there.
+ */
+bool load() {
+    if (s.library)
+        return true;
+    s.library = dlopen(REAL_LIBRARY, RTLD_NOW);
+    if (!s.library) {
+        ALOGE("no autofocus: %s", dlerror());
+        return false;
+    }
+    for (int i = 0; i < FUNCTIONS; i++)
+        s.call[i] = (Function)dlsym(s.library, NAMES[i]);
+    return true;
+}
+
+/*
+ * Brief: call one of Samsung's functions.
+ * Params: f - which; a/b/c/d - its arguments.
+ * Returns: what it returns, 0 if it isn't there.
+ */
+int forward(int f, int a, int b, int c, int d) {
+    return load() && s.call[f] ? s.call[f](a, b, c, d) : 0;
+}
+
+/*
+ * Brief: one of the 16-bit values the camera program's table points to.
+ * Params: i - place in the table.
+ * Returns: the value.
+ */
+uint16_t &value(int i) {
+    return *(uint16_t *)s.table[i];
+}
+
+/*
+ * Brief: move the lens and tell the camera program.
+ * Params: position - where to.
+ * Returns: nothing.
+ */
+void move(int position) {
+    ((void (*)(uint32_t, int))s.functions[MOVE])(s.table[CONTEXT], position);
+    value(LENS) = (uint16_t)position;
+}
+/*
+ * Brief: the range of the lens, written into the camera module in the factory. The camera program reads it a
+ *        little after it has started; before that there are only zeros or a rough guess.
+ * Params: far/near - receive the positions for infinity and for the closest distance.
+ * Returns: nothing.
+ */
+void range(int *far, int *near) {
+    const uint16_t *data = (const uint16_t *)s.table[LENS_DATA];
+    *far = USUAL_FAR;
+    *near = USUAL_NEAR;
+    if (data && data[0] >= 60 && data[0] <= 330 && data[5] >= data[0] + 120 && data[5] < 512) {
+        *far = data[0];
+        *near = data[5];
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+/*
+ * Brief: focus, called once per picture.
+ * Params: a/b/c/d - passed on.
+ * Returns: what Samsung's function returns.
+ */
+int AF_Lib_Algorithm(int a, int b, int c, int d) {
+    if (!s.ours)
+        return forward(ALGORITHM, a, b, c, d);
+    if (s.search.phase() == FocusSearch::WAIT) {
+        int far, near;
+        range(&far, &near);
+        s.search.range(far, near);
+    }
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const double now = t.tv_sec + t.tv_nsec / 1e9;
+    const int to = s.search.picture((const uint32_t *)(s.table[STATISTICS] + GRID_OFFSET), (float)(now - s.last));
+    s.last = now;
+    if (to != FocusSearch::KEEP)
+        move(to);
+    value(STATUS) = s.search.status();
+    return 0;
+}
+
+/*
+ * Brief: start over, called when the camera starts and when the focus mode changes.
+ * Params: a/b/c/d - passed on.
+ * Returns: what Samsung's function returns.
+ */
+int AF_Lib_Algorithm_Init(int a, int b, int c, int d) {
+    const int r = forward(ALGORITHM_INIT, a, b, c, d);
+    s.ours = false;
+    if (!s.functions || !s.table)
+        return r;
+    const int before = s.mode, mode = *(const int *)s.table[MODE];
+    s.mode = mode;
+    if (mode < ONCE || mode > FOLLOW_OTHER)
+        return r;
+    s.ours = true;
+    int far, near;
+    range(&far, &near);
+    const int lens = value(LENS);
+    /* If the lens has been somewhere before, that is where to start looking. */
+    const bool known = lens >= far / 2 && lens < 512, once = mode < FOLLOW_PHOTO;
+    if (known && mode == before && !once && lens == s.search.lens() && s.search.phase() != FocusSearch::WAIT)
+        return r;       /* still at it */
+    s.search.start(far, near, known ? lens : far, !known, once);
+    value(STATUS) = s.search.status();
+    return r;
+}
+
+/*
+ * Brief: connects the camera program and the library.
+ * Params: a - table of functions to move the lens and to log; b - table of addresses of values; c/d - passed on.
+ * Returns: what Samsung's function returns.
+ */
+int AF_If_link(int a, int b, int c, int d) {
+    s.functions = (uint32_t *)a;
+    s.table = (uint32_t *)b;
+    return forward(IF_LINK, a, b, c, d);
+}
+/* These only pass the call on. */
+int AF_Lib_Debug(int a, int b, int c, int d) { return forward(DEBUG, a, b, c, d); }
+int AF_Lib_GetPosition(int a, int b, int c, int d) { return forward(GET_POSITION, a, b, c, d); }
+int AF_Lib_GetStatus(int a, int b, int c, int d) { return forward(GET_STATUS, a, b, c, d); }
+int AF_Lib_GetVersion(int a, int b, int c, int d) { return forward(GET_VERSION, a, b, c, d); }
+int AF_Lib_Manual_Move(int a, int b, int c, int d) { return forward(MANUAL_MOVE, a, b, c, d); }
+int AF_Lib_SetDefaultPosition(int a, int b, int c, int d) { return forward(SET_DEFAULT_POSITION, a, b, c, d); }
+int AF_Lib_SoftLanding(int a, int b, int c, int d) { return forward(SOFT_LANDING, a, b, c, d); }
+int AF_PowerOn_Init(int a, int b, int c, int d) { return forward(POWER_ON_INIT, a, b, c, d); }
+
+}  // extern "C"
