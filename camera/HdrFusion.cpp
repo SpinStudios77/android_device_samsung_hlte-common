@@ -56,6 +56,19 @@ const double RANGE_SIGMA = 20.0;
  */
 const int GHOST_BASE = 14;
 const int GHOST_SLOPE = 24;
+/*
+ * Before that, whole areas decide (see stillBlocks): the mean of 8x8 pixels may differ by MOVED_NOISE times what is
+ * usual in this pair of pictures, plus MOVED_BASE levels, but no more than MOVED_MOST.
+ */
+const double MOVED_NOISE = 4.0;
+const double MOVED_BASE = 1.5;
+const double MOVED_MOST = 11.0;
+/* Exposures (see fuse): how much the light of an area may differ from the reference's, as a share of it. */
+const double MOVED_LIGHT = 0.3;
+/* The same where the reference is clipped: this share of its light has to be there, else something was in the way. */
+const double GAP_LIGHT = 0.6;
+/* How much more things stand out from their surroundings, as a share of the difference (see brightenRow). */
+const double NIGHT_CLARITY = 0.25;
 /* Chroma smoothing of night shots: radius (chroma pixels) and luma range sigma. */
 const int CHROMA_RADIUS = 3;
 const double CHROMA_SIGMA = 12.0;
@@ -81,18 +94,60 @@ const int WB_LUMA_MIN = 24;
 const int WB_LUMA_MAX = 235;
 /* Luma noise reduction (see denoiseLuma): filter radius at each (half and quarter) level. */
 const int LUMA_NR_RADIUS = 3;
+/*
+ * Grain of single pixels: two that differ by more than GRAIN_RANGE times the noise are on
+ * different sides of an edge; pixels move by GRAIN_SHARE of the way to their neighbours' mean.
+ */
+const double GRAIN_RANGE = 4.0;
+const double GRAIN_SHARE = 0.75;
+/* Dark dots: the ring around one may differ by DOT_EVEN times the noise, see dotsRow(). */
+const double DOT_EVEN = 4.5;
+/*
+ * Large colour patches (see smoothPatches): chroma samples per side of a block, filter radius in
+ * blocks, passes, and the differences in luma and colour at which two areas stop sharing.
+ */
+const int PATCH_BLOCK = 4;  /* enlargeRow4() counts on 4 */
+const int PATCH_RADIUS = 6;
+const int PATCH_PASSES = 2;
+const double PATCH_LUMA = 14.0;
+const double PATCH_COLOUR = 4.5;
 /* Night shots: luma noise reduction strength (in units of the measured noise). */
 const double NIGHT_NR = 1.5;
 /*
- * HDR (see fuse and learnResponse): linear light above which highlights are
- * rolled off (0.5 = luma ~186), strength of the local shadow lift (gain
- * 1 + HDR_LIFT * (1 - b)^3, like Night's), and the reference luma range and
- * sample count used to learn how the other exposures map onto it.
+ * HDR (see fuse). Light is counted in LIGHT steps; that many are the white of the 0 EV frame.
+ *
+ * Highlights: up to KNEE (as light, 1 = white) everything looks as the camera would show it. From there on each
+ * doubling of the light gets its share of what is left up to white, which is reached at the
+ * brightness that all but HDR_BLOWN of the picture stay below (small lamps may be plain white), at most
+ * HDR_RANGE times the 0 EV frame's white.
  */
-const double HDR_KNEE = 0.5;
-const double HDR_LIFT = 0.6;
-const int RESP_REF_MIN = 8;
-const int RESP_REF_MAX = 230;
+const int LIGHT = 4096;
+const double KNEE = 0.2;
+const double HDR_BLOWN = 0.004;
+const double HDR_RANGE = 15.0;
+/*
+ * Very bright colours turn pale in the camera, because red, green and blue go through its curve one by one.
+ * Here they do so by this share at least, and more and more from this output luma on.
+ */
+const double HDR_PALE = 0.1;
+const double HDR_PALE_FROM = 218.0;
+/*
+ * Overall brightness: the median of the picture should lie between KEY_LOW and KEY_HIGH (luma). It is moved
+ * KEY_SHARE of the way there. If more than KEY_OVER of the picture would be brighter than white, it gets a
+ * little darker. All of it within GAIN_MIN to GAIN_MAX (in light).
+ */
+const double KEY_LOW = 72.0;
+const double KEY_HIGH = 124.0;
+const double KEY_OVER = 0.08;
+const double KEY_SHARE = 0.6;
+const double GAIN_MIN = 0.2;
+const double GAIN_MAX = 2.0;
+/*
+ * Learning how two exposures belong together (see fitExposure): above RESP_REF_MAX a colour counts as clipped, up to
+ * RESP_REF_TRUST leaving those out doesn't pull the median down, and a level needs that many samples.
+ */
+const int RESP_REF_MAX = 246;
+const double RESP_REF_TRUST = 215;
 const uint32_t RESP_MIN_SAMPLES = 64;
 const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
@@ -406,8 +461,92 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy) {
     }
 }
 
+namespace {
+
+/*
+ * Brief: mean luma of each LOW x LOW block of a moved frame, from every other pixel of every other row.
+ * Params: f - the frame; sx/sy - its shift; low - receives the blocks (width and height divided by LOW,
+ *         rounded up).
+ * Returns: nothing.
+ */
+void movedLuma(const Frame &f, int sx, int sy, Buffer<uint8_t> *low) {
+    const int w = f.width, h = f.height, lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
+    low->resize((size_t)lw * lh);
+    /* blocks that lie inside the frame with their shift, the others are clamped */
+    const int from = std::min(lw, std::max(0, (-sx + LOW - 1) / LOW)), to = std::max(from, std::min(lw, (w - std::max(0, sx)) / LOW));
+    parallelFor(lh, [&](int y0, int y1) {
+        std::vector<uint16_t> sum(lw);
+        for (int by = y0; by < y1; by++) {
+            std::fill(sum.begin(), sum.end(), 8);
+            for (int j = 0; j < LOW; j += 2) {
+                const uint8_t *r = &f.y[(size_t)clampi(by * LOW + j + sy, 0, h - 1) * w];
+                for (int bx = from; bx < to; bx++) {
+                    const uint8x8_t v = vld1_u8(r + bx * LOW + sx);
+                    const uint8x8x2_t z = vuzp_u8(v, v);
+                    const uint16x4_t p = vpaddl_u8(z.val[0]);
+                    sum[bx] += vget_lane_u16(p, 0) + vget_lane_u16(p, 1);
+                }
+                for (int bx = 0; bx < lw; bx++) {
+                    if (bx == from)
+                        bx = to;
+                    if (bx >= lw)
+                        break;
+                    for (int i = 0; i < LOW; i += 2)
+                        sum[bx] += r[clampi(bx * LOW + i + sx, 0, w - 1)];
+                }
+            }
+            for (int bx = 0; bx < lw; bx++)
+                (*low)[(size_t)by * lw + bx] = (uint8_t)(sum[bx] >> 4);
+        }
+    }, 32);
+}
+
+/*
+ * Brief: mark every block that has a marked one next to it as well.
+ * Params: map - 1 for marked blocks, changed in place; lw/lh - its size.
+ * Returns: nothing.
+ */
+void widen(Buffer<uint8_t> *map, int lw, int lh) {
+    const Buffer<uint8_t> from(*map);
+    for (int y = 0; y < lh; y++)
+        for (int x = 0; x < lw; x++) {
+            uint8_t any = 0;
+            for (int j = std::max(0, y - 1); j <= std::min(lh - 1, y + 1); j++)
+                for (int i = std::max(0, x - 1); i <= std::min(lw - 1, x + 1); i++)
+                    any |= from[(size_t)j * lw + i];
+            (*map)[(size_t)y * lw + x] = any;
+        }
+}
+
+/*
+ * Brief: find the areas of a burst frame in which something moved. Single pixels can't tell that from noise, and
+ *        deciding for each of them leaves speckled ghosts; the mean of a block can.
+ * Params: a/b - block means of the reference and of the frame; lw/lh - their size; still - receives 0 for
+ *         blocks with motion and those next to them, 1 for the others.
+ * Returns: nothing.
+ */
+void stillBlocks(const Buffer<uint8_t> &a, const Buffer<uint8_t> &b, int lw, int lh, Buffer<uint8_t> *still) {
+    uint32_t hist[256] = {}, sum = 0;
+    for (size_t i = 0; i < a.size(); i++)
+        hist[abs(a[i] - b[i])]++;
+    int middle = 0;
+    while (middle < 255 && sum + hist[middle] < a.size() / 2)
+        sum += hist[middle++];
+    const double usual = middle - 0.5 + (a.size() / 2.0 - sum) / std::max(1u, hist[middle]);
+    const int most = (int)lround(std::min(MOVED_MOST, MOVED_NOISE * std::max(0.0, usual) + MOVED_BASE));
+    still->resize(a.size());
+    for (size_t i = 0; i < a.size(); i++)
+        (*still)[i] = abs(a[i] - b[i]) > most;
+    widen(still, lw, lh);
+    for (uint8_t &v : *still)
+        v = !v;
+}
+
+}  // namespace
+
 void NightMerger::start(Frame &&ref) {
     mRef = std::move(ref);
+    movedLuma(mRef, 0, 0, &mLow);
     mAligner.setReference(mRef);
     mFrames = 1;
     /* The sums start with the first frame. */
@@ -441,8 +580,15 @@ void NightMerger::add(const Frame &f, int *dx, int *dy) {
     int last = cw;
     while (last > first && (2 * last - 1 + sx > w - 1 || last - 1 + csx > cw - 1))
         last--;
+    const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
+    Buffer<uint8_t> low, still;
+    movedLuma(f, sx, sy, &low);
+    stillBlocks(mLow, low, lw, lh, &still);
     parallelFor(ch, [&](int c0, int c1) {
+        Buffer<uint8_t> rest(cw + 8);
         for (int cy = c0; cy < c1; cy++) {
+            for (int x = 0; x < cw; x++)
+                rest[x] = still[(size_t)(cy / (LOW / 2)) * lw + x / (LOW / 2)] ? 255 : 0;
             const uint8_t *r0 = &mRef.y[(size_t)(2 * cy) * w];
             const uint8_t *r1 = r0 + w;
             const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + sy, 0, h - 1) * w];
@@ -455,7 +601,7 @@ void NightMerger::add(const Frame &f, int *dx, int *dy) {
             uint8_t *count = &mCount[(size_t)cy * cw];
             const int done = first + addBlocks(r0 + 2 * first, r1 + 2 * first, f0 + 2 * first + sx, f1 + 2 * first + sx,
                                                fu + first + csx, fv + first + csx, last - first, GHOST_BASE,
-                                               s0 + 2 * first, s1 + 2 * first, su + first, sv + first, count + first);
+                                               rest.data() + first, s0 + 2 * first, s1 + 2 * first, su + first, sv + first, count + first);
             for (int cx = 0; cx < cw; cx++) {
                 if (cx == first)
                     cx = done;
@@ -471,7 +617,7 @@ void NightMerger::add(const Frame &f, int *dx, int *dy) {
                  * brightness, like shot noise). Moving things stay as in the first frame.
                  */
                 int thr = 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE);
-                if (abs(gf - gr) > thr)
+                if (abs(gf - gr) > thr || !rest[cx])
                     continue;
                 s0[x0] += f0[xa];
                 s0[x0 + 1] += f0[xb];
@@ -487,7 +633,7 @@ void NightMerger::add(const Frame &f, int *dx, int *dy) {
     mFrames++;
 }
 
-int NightMerger::finish(Frame *out, bool night) {
+int NightMerger::average(Frame *out) {
     const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
     const int used = mFrames;
     out->width = w;
@@ -509,8 +655,14 @@ int NightMerger::finish(Frame *out, bool night) {
     mSumU = Buffer<uint16_t>();
     mSumV = Buffer<uint16_t>();
     mCount = Buffer<uint8_t>();
+    mLow = Buffer<uint8_t>();
     mRef = Frame();
     mFrames = 0;
+    return used;
+}
+
+int NightMerger::finish(Frame *out, bool night) {
+    const int used = average(out);
 
     /* Chroma noise (the red/green blotches of dark areas), then the luma blotches. */
     smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA);
@@ -522,6 +674,93 @@ int NightMerger::finish(Frame *out, bool night) {
     }
     return used;
 }
+
+namespace {
+
+template <typename T> void downsum(const T *src, int w, int h, Buffer<uint16_t> *dst);  /* see below */
+
+/*
+ * Brief: remove large faint colour patches: means of blocks of chroma samples are smoothed among
+ *        blocks of similar brightness and colour, and what that changes is added to the
+ *        samples, smoothly enlarged. Real differences in colour are stronger, so they stay.
+ * Params: img - the image, changed in place.
+ * Returns: nothing.
+ */
+void smoothPatches(Frame *img) {
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    const int bw = cw / PATCH_BLOCK, bh = ch / PATCH_BLOCK;
+    if (bw < 2 * PATCH_RADIUS || bh < 2 * PATCH_RADIUS)
+        return;
+    /* Brightness and colours of the blocks: sums of 64 and 16 samples. */
+    Buffer<uint16_t> sum[3], half, quarter;
+    downsum(img->y.data(), w, 2 * ch, &half);
+    downsum(half.data(), cw, ch & ~1, &quarter);
+    downsum(quarter.data(), cw / 2, (ch / 2) & ~1, &sum[0]);
+    downsum(img->u.data(), cw, ch & ~1, &half);
+    downsum(half.data(), cw / 2, (ch / 2) & ~1, &sum[1]);
+    downsum(img->v.data(), cw, ch & ~1, &half);
+    downsum(half.data(), cw / 2, (ch / 2) & ~1, &sum[2]);
+    Buffer<float> now[3], tmp[3];
+    for (int c = 0; c < 3; c++) {
+        now[c].resize((size_t)bw * bh);
+        tmp[c].resize((size_t)bw * bh);
+        const float one = c ? 1.0f / 16 : 1.0f / 64;
+        for (size_t i = 0; i < now[c].size(); i++)
+            now[c][i] = sum[c][i] * one;
+    }
+    const int taps = 2 * PATCH_RADIUS + 1;
+    float near[taps];
+    for (int i = 0; i < taps; i++)
+        near[i] = (float)exp(-0.5 * (i - PATCH_RADIUS) * (i - PATCH_RADIUS) / (PATCH_RADIUS / 1.8 * PATCH_RADIUS / 1.8));
+    /* Weight by difference: Tukey's biweight, which is 0 at sqrt(5) times the value where a Gaussian's slope is steepest. */
+    const float luma = (float)(1 / (5 * PATCH_LUMA * PATCH_LUMA)), colour = (float)(1 / (5 * PATCH_COLOUR * PATCH_COLOUR));
+    for (int pass = 0; pass < 2 * PATCH_PASSES; pass++) {
+        /* even passes along the rows, odd ones down the columns */
+        const bool down = pass & 1;
+        const Buffer<float> *src = down ? tmp : now;
+        Buffer<float> *dst = down ? now : tmp;
+        parallelFor(bh, [&](int y0, int y1) {
+            const int pw = bw + 2 * PATCH_RADIUS;
+            Buffer<float> pad(3 * (size_t)pw);
+            const float *s[3][taps];
+            float *d[3];
+            for (int y = y0; y < y1; y++) {
+                for (int c = 0; c < 3; c++) {
+                    if (!down)
+                        padRow(&src[c][(size_t)y * bw], bw, PATCH_RADIUS, pad.data() + c * pw);
+                    for (int k = 0; k < taps; k++)
+                        s[c][k] = down ? &src[c][(size_t)clampi(y + k - PATCH_RADIUS, 0, bh - 1) * bw] : pad.data() + c * pw + k;
+                    d[c] = &dst[c][(size_t)y * bw];
+                }
+                patchRow(s[0], s[1], s[2], near, taps, luma, colour, bw, d[0], d[1], d[2]);
+            }
+        }, 16);
+    }
+    /* The change of each block in 1/64 levels, then enlarged between the blocks' centres. */
+    Buffer<int16_t> du((size_t)bw * bh), dv((size_t)bw * bh);
+    for (size_t i = 0; i < du.size(); i++) {
+        du[i] = (int16_t)lroundf(64 * now[1][i] - 4 * sum[1][i]);
+        dv[i] = (int16_t)lroundf(64 * now[2][i] - 4 * sum[2][i]);
+    }
+    parallelFor(ch, [&](int y0, int y1) {
+        Buffer<int16_t> line((size_t)bw + 2);
+        for (int y = y0; y < y1; y++) {
+            const int at = clampi(2 * y + 1 - PATCH_BLOCK, 0, 2 * PATCH_BLOCK * (bh - 1));
+            const size_t a = (size_t)(at / (2 * PATCH_BLOCK)) * bw, b = std::min(a + bw, (size_t)(bh - 1) * bw);
+            const int part = at % (2 * PATCH_BLOCK);
+            for (int c = 0; c < 2; c++) {
+                const int16_t *from = (c ? dv : du).data();
+                for (int x = 0; x < bw; x++)
+                    line[x + 1] = (int16_t)((from[a + x] * (2 * PATCH_BLOCK - part) + from[b + x] * part) / (2 * PATCH_BLOCK));
+                line[0] = line[1];
+                line[bw + 1] = line[bw];
+                enlargeRow4(line.data() + 1, bw, y, cw, &(c ? img->v : img->u)[(size_t)y * cw]);
+            }
+        }
+    }, 32);
+}
+
+}  // namespace
 
 void smoothChroma(Frame *img, int radius, double sigma) {
     /*
@@ -580,6 +819,7 @@ void smoothChroma(Frame *img, int radius, double sigma) {
             }
         }
     });
+    smoothPatches(img);
 }
 
 void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
@@ -682,37 +922,126 @@ double estimateNoise(const Frame &img) {
 namespace {
 
 /*
- * Brief: noise level of a plane: median absolute difference between a sample
- *        and the mean of its 4 neighbours (sparse grid), scaled to the standard
- *        deviation of white noise.
- * Params: p - samples; w/h - size; lo/hi - only samples in this range count
- *         (keeps clipped blacks and whites out).
- * Returns: the noise standard deviation in sample units (0 if no samples).
+ * How noisy each brightness of a plane is. Dark parts, brightened by the camera's curve, are often three
+ * times as noisy as bright ones; one strength for all would smear the ones or leave the others.
+ * To the filters the plane is shown on a scale on which the noise is the same everywhere.
  */
-double planeNoise(const uint16_t *p, int w, int h, int lo, int hi) {
-    std::vector<uint32_t> hist(4 * 4096 + 1, 0);
-    uint32_t n = 0;
-    /* A few hundred thousand samples are enough for a median. */
-    const int ystep = std::max(2, h / 256);
-    for (int y = 1; y < h - 1; y += ystep) {
-        const uint16_t *r = p + (size_t)y * w, *up = r - w, *down = r + w;
-        for (int x = 1; x < w - 1; x += 2) {
-            const int v = r[x];
-            if (v < lo || v > hi)
-                continue;
-            const int d = abs(4 * v - r[x - 1] - r[x + 1] - up[x] - down[x]);
-            hist[std::min(d, 4 * 4096)]++;
-            n++;
+struct NoiseScale {
+    static const int BINS = 16;        /* steps of brightness the noise is measured in */
+    static const int UNIT = 24;        /* the noise on the even scale; every plane then stays below 16384 */
+    double sigma[BINS] = {};           /* measured noise, standard deviation in units of the plane */
+    double mean = 0;                   /* of all samples */
+    int top = 0;                       /* largest value of the plane */
+    std::vector<uint16_t> to, back;    /* plane value -> even scale, and the other way in 1/1 */
+
+    /*
+     * Brief: measure a plane: the median difference between a sample and the mean of its 4 neighbours, on
+     *        a sparse grid, scaled to the standard deviation of white noise.
+     * Params: p - samples; w/h - size; white - the value of white (a multiple of 255); T - sample type.
+     * Returns: false if there is nothing to measure.
+     */
+    template <typename T> bool measure(const T *p, int w, int h, int white) {
+        top = white;
+        const int bin = (white + BINS) / BINS, most = 4 * white + 1;
+        const int scale = std::max(1, most / 1024);  /* the histograms' step */
+        std::vector<uint32_t> hist(BINS * (size_t)(most / scale + 1), 0), all(most / scale + 1, 0);
+        const int ystep = std::max(2, h / 256);  /* a few hundred thousand samples are enough */
+        for (int y = 1; y < h - 1; y += ystep) {
+            const T *r = p + (size_t)y * w, *up = r - w, *down = r + w;
+            for (int x = 1 + (y & 1); x < w - 1; x += 2) {
+                const int v = r[x], d = abs(4 * v - r[x - 1] - r[x + 1] - up[x] - down[x]) / scale;
+                if (v < white / 60 || v > white - white / 13)  /* clipped */
+                    continue;
+                hist[(size_t)(v / bin) * (most / scale + 1) + d]++;
+                all[d]++;
+            }
         }
+        auto median = [&](const uint32_t *n) {
+            uint64_t sum = 0, acc = 0;
+            for (int d = 0; d <= most / scale; d++)
+                sum += n[d];
+            if (sum < 400)
+                return -1.0;
+            int d = 0;
+            while (acc + n[d] < sum / 2)
+                acc += n[d++];
+            /* inside the step, or a quiet picture would only have a few possible results */
+            const double m = scale * (d - 0.5 + (sum / 2.0 - acc) / std::max(1u, n[d]));
+            return std::max(0.0, 1.4826 * m / 4.0 / sqrt(1.25));
+        };
+        mean = median(all.data());
+        if (mean <= 0)
+            return false;
+        int last = -1;
+        for (int i = 0; i < BINS; i++) {
+            const double s = median(&hist[(size_t)i * (most / scale + 1)]);
+            sigma[i] = s < 0 ? -1 : std::min(3 * mean, std::max(mean / 3, s));
+            if (sigma[i] < 0)
+                continue;
+            for (int j = last + 1; j < i; j++)  /* brightnesses that don't occur get what is next to them */
+                sigma[j] = last < 0 ? sigma[i] : sigma[last] + (sigma[i] - sigma[last]) * (j - last) / (i - last);
+            last = i;
+        }
+        for (int j = last + 1; j < BINS; j++)
+            sigma[j] = last < 0 ? mean : sigma[last];
+        /* Texture also counts as noise; it differs from step to step, noise doesn't. */
+        double even[BINS];
+        for (int i = 0; i < BINS; i++) {
+            const double a = sigma[std::max(0, i - 1)], b = sigma[i], d = sigma[std::min(BINS - 1, i + 1)];
+            even[i] = std::max(std::min(a, b), std::min(std::max(a, b), d));  /* median of three */
+        }
+        std::copy(even, even + BINS, sigma);
+        return true;
     }
-    if (n == 0)
-        return 0;
-    uint32_t half = n / 2, acc = 0;
-    int med = 0;
-    while (med < 4 * 4096 && acc + hist[med] < half)
-        acc += hist[med++];
-    return 1.4826 * (med / 4.0) / sqrt(1.25);
-}
+
+    /*
+     * Brief: the noise at a brightness.
+     * Params: v - value of the plane.
+     * Returns: the standard deviation, between the measured steps.
+     */
+    double at(double v) const {
+        const double bin = (top + BINS) / BINS, p = std::min(std::max(v / bin - 0.5, 0.0), BINS - 1.0);
+        const int i = std::min((int)p, BINS - 2);
+        return sigma[i] + (sigma[i + 1] - sigma[i]) * (p - i);
+    }
+
+    /*
+     * Brief: prepare the tables for even() and restore().
+     * Params: none.
+     * Returns: the noise on the even scale, for a filter's range.
+     */
+    double prepare() {
+        std::vector<double> sum((size_t)top + 1, 0);
+        for (int v = 1; v <= top; v++)
+            sum[v] = sum[v - 1] + 1 / at(v - 0.5);
+        const double unit = std::min((double)UNIT, 16000 / sum[top]);
+        to.resize((size_t)top + 1);
+        for (int v = 0; v <= top; v++)
+            to[v] = (uint16_t)lround(sum[v] * unit);
+        back.resize((size_t)to[top] + 1);
+        for (int e = 0, v = 0; e <= to[top]; e++) {
+            while (v < top && sum[v + 1] * unit < e)
+                v++;
+            const double part = v < top ? (e / unit - sum[v]) / (sum[v + 1] - sum[v]) : 0;
+            back[e] = (uint16_t)std::min(top, (int)lround(v + std::max(0.0, part)));
+        }
+        return unit;
+    }
+
+    /*
+     * Brief: put a plane on the even scale, or take it back.
+     * Params: table - to or back; p - the plane, changed in place.
+     * Returns: nothing.
+     */
+    static void apply(const std::vector<uint16_t> &table, Buffer<uint16_t> *p) {
+        const int most = (int)table.size() - 1;
+        parallelFor((int)(p->size() / 4096 + 1), [&](int a, int b) {
+            const size_t end = std::min(p->size(), (size_t)b * 4096);
+            for (size_t i = (size_t)a * 4096; i < end; i++)
+                (*p)[i] = table[std::min<int>((*p)[i], most)];
+        }, 16);
+    }
+};
 
 /*
  * Brief: halve a plane: each output sample is the sum of a 2x2 block (so the
@@ -810,32 +1139,90 @@ void denoiseLuma(Frame *img, double strength) {
      * frame averaging is mostly blotches a few pixels wide, which a filter at
      * full resolution can't tell from detail. So the luma is halved twice
      * (2x2 sums, no rounding), each level is smoothed with an edge-preserving
-     * bilateral filter whose range is strength x that level's measured noise,
-     * and only the changes are added back, upsampled: blotches flatten while
-     * fine detail, edges and texture stronger than the noise stay as they were.
+     * bilateral filter whose range is strength x that level's measured noise
+     * at that brightness, and only the changes are added back, upsampled:
+     * blotches flatten while edges and texture stronger than the noise stay as
+     * they were. In the end the grain of single pixels is softened.
      */
     if (strength <= 0 || img->width < 64 || img->height < 64)
         return;
     /* Rows past the last multiple of 4 (e.g. 2322-line pictures) are left as they are. */
     const int w = img->width, h = img->height & ~3;
     const int lw1 = w / 2, h1 = h / 2, lw2 = lw1 / 2, h2 = h1 / 2;
-    Buffer<uint16_t> l1, l2, f1, f2;
+    Buffer<uint8_t> out((size_t)w * h);
+    NoiseScale noise;  /* of the grain; what comes before the grain filter hardly changes that */
+    if (!noise.measure(img->y.data(), w, h, 255))
+        return;
+    {
+        /* First the dark dots, before anything spreads them. */
+        uint8_t even[64];
+        for (int i = 0; i < 64; i++)
+            even[i] = (uint8_t)clampi((int)lround(DOT_EVEN * noise.at(4 * i + 2)), 2, 24);
+        parallelFor(h, [&](int y0, int y1) {
+            Buffer<uint8_t> pad(7 * (size_t)(w + 6));
+            uint8_t *r[7];
+            const uint8_t *s[7];
+            auto load = [&](int k, int y) { padRow(&img->y[(size_t)clampi(y, 0, h - 1) * w], w, 3, r[k]); };
+            for (int k = 0; k < 7; k++) {
+                r[k] = pad.data() + k * (size_t)(w + 6);
+                if (k < 6)
+                    load(k, y0 - 3 + k);
+            }
+            for (int y = y0; y < y1; y++) {
+                load(6, y + 3);
+                for (int k = 0; k < 7; k++)
+                    s[k] = r[k] + 3;
+                dotsRow(s, even, w, &out[(size_t)y * w]);
+                std::rotate(r, r + 1, r + 7);
+            }
+        });
+        if (h < img->height)
+            out.insert(out.end(), img->y.begin() + (size_t)w * h, img->y.end());
+        img->y.swap(out);
+    }
+    Buffer<uint16_t> l1, l2, f1, f2, m1;
     downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
     downsum(l1.data(), lw1, h1, &l2);       /* level 2: quarter resolution, values x16 */
-    const double s2 = planeNoise(l2.data(), lw2, h2, 16 * 16, 16 * 235);
+    auto smoothed = [&](const Buffer<uint16_t> &plane, int pw, int ph, int white, Buffer<uint16_t> *out) {
+        NoiseScale noise;
+        if (!noise.measure(plane.data(), pw, ph, white))
+            return false;
+        const double sigma = noise.prepare();
+        Buffer<uint16_t> even(plane);
+        NoiseScale::apply(noise.to, &even);
+        bilateralPlane(even, pw, ph, strength * sigma, out);
+        NoiseScale::apply(noise.back, out);
+        return true;
+    };
     /* Push the level-2 changes into level 1, then smooth level 1 itself. */
-    Buffer<uint16_t> m1;
-    if (s2 > 0) {
-        bilateralPlane(l2, lw2, h2, strength * s2, &f2);
+    const bool two = smoothed(l2, lw2, h2, 16 * 255, &f2);
+    if (two) {
         m1.resize(l1.size());
         addUpsampled(l1.data(), lw1, h1, f2, l2, m1.data());
     }
-    const Buffer<uint16_t> &from = s2 > 0 ? m1 : l1;
-    const double s1 = planeNoise(from.data(), lw1, h1, 4 * 16, 4 * 235);
-    if (s1 > 0)
-        bilateralPlane(from, lw1, h1, strength * s1, &f1);
-    if (s1 > 0 || s2 > 0)
-        addUpsampled(img->y.data(), w, h, s1 > 0 ? f1 : m1, l1, img->y.data());
+    const bool one = smoothed(two ? m1 : l1, lw1, h1, 4 * 255, &f1);
+    if (one || two)
+        addUpsampled(img->y.data(), w, h, one ? f1 : m1, l1, img->y.data());
+
+    /* What is left is the grain of single pixels: soften it. */
+    GrainLimit limit;
+    for (int i = 0; i < 64; i++)
+        limit.set(i, clampi((int)lround(GRAIN_RANGE * noise.at(4 * i + 2)), 1, 48));
+    const int16_t share = (int16_t)(32767 * std::min(1.0, GRAIN_SHARE * strength / 1.5));
+    parallelFor(h, [&](int y0, int y1) {
+        Buffer<uint8_t> pad(3 * (size_t)(w + 2));
+        uint8_t *r[3] = { pad.data(), pad.data() + w + 2, pad.data() + 2 * (w + 2) };
+        padRow(&img->y[(size_t)std::max(y0 - 1, 0) * w], w, 1, r[0]);
+        padRow(&img->y[(size_t)y0 * w], w, 1, r[1]);
+        for (int y = y0; y < y1; y++) {
+            padRow(&img->y[(size_t)std::min(y + 1, h - 1) * w], w, 1, r[2]);
+            grainRow(r[0] + 1, r[1] + 1, r[2] + 1, limit, share, w, &out[(size_t)y * w]);
+            std::rotate(r, r + 1, r + 3);
+        }
+    });
+    if (h < img->height)
+        memcpy(&out[(size_t)w * h], &img->y[(size_t)w * h], (size_t)(img->height - h) * w);
+    img->y.swap(out);
 }
 
 namespace {
@@ -918,6 +1305,7 @@ void nightToneMap(Frame *img, double lift) {
      * surroundings b (0..1) is 1 + lift * (1 - b)^3.
      */
     const ShadowGain gain(std::min(lift, NIGHT_MAX_GAIN - 1.0), NIGHT_CHROMA_MAX);
+    const int clarity = (int)lround(256 * NIGHT_CLARITY);
     uint8_t range[64];  /* how much a block counts by its luma (0..255) */
     for (int d = 0; d < 64; d++)
         range[d] = (uint8_t)lround(255 * rangeWeight(d, RANGE_SIGMA));
@@ -939,7 +1327,7 @@ void nightToneMap(Frame *img, double lift) {
             }
             uint8_t *y0 = &img->y[(size_t)(2 * cy) * w];
             halveRows(y0, y0 + w, luma.data(), cw);
-            brightenRow(luma.data(), node, Distance(cy), range, gain, cw, y0, y0 + w,
+            brightenRow(luma.data(), node, Distance(cy), range, gain, clarity, cw, y0, y0 + w,
                         &img->u[(size_t)cy * cw], &img->v[(size_t)cy * cw]);
         }
     });
@@ -948,101 +1336,326 @@ void nightToneMap(Frame *img, double lift) {
 namespace {
 
 /*
- * Brief: learn how one bracket frame's luma maps onto the reference frame's
- *        brightness scale, "reference-equivalent luma" in x16 fixed point
- *        (255 x 16 is the reference's white; brighter values are what the
- *        reference could not show). For every luma level of the frame, the
- *        median reference luma at the same places is taken, where the
- *        reference is neither too dark nor near clipping; levels without
- *        enough samples are interpolated, and beyond the measured range the
- *        mapping continues in proportion (a gamma-law extension), so it covers
- *        the reference's clipped highlights (-2 EV frame) and its noise floor
- *        (+2 EV frame). This follows the ISP's real tone curve, which is not a
- *        plain gamma, so the frames agree where they overlap.
- * Params: f - the bracket frame; fdx/fdy - its shift (from align); ref - the
- *         reference frame; expo - nominal exposure ratio to the reference
- *         (4 for -2 EV, 1/4 for +2 EV), used only if nothing can be measured;
- *         map - receives 256 entries, non-decreasing.
+ * The camera's tone curve: what it makes of light in 64 equal steps up to white. It is in the tuning files of all
+ * sensors of the Note 3 (vendor/samsung/hlte-common, libchromatix_*.so, 64 bytes each from 0x1a08 on), for
+ * photos nearly the same in all of them. Undoing it gives real light: there, two exposures only differ by a factor.
+ */
+const uint8_t CAMERA_CURVE[65] = {
+    0, 14, 30, 48, 66, 79, 91, 102, 114, 123, 131, 139, 146, 152, 159, 164, 169, 172, 177, 180, 185, 188, 192, 194, 197, 200,
+    203, 205, 207, 210, 212, 214, 216, 218, 221, 224, 225, 227, 229, 230, 231, 232, 233, 234, 235, 236, 237, 237, 238, 239,
+    240, 241, 242, 243, 244, 245, 246, 246, 247, 248, 249, 251, 252, 254, 255
+};
+
+/*
+ * Brief: what the camera's curve makes of light.
+ * Params: light - 1 is white.
+ * Returns: the value, 0 to 255.
+ */
+double toValue(double light) {
+    const double p = std::min(std::max(light, 0.0), 1.0) * 64;
+    const int i = std::min((int)p, 63);
+    return CAMERA_CURVE[i] + (CAMERA_CURVE[i + 1] - CAMERA_CURVE[i]) * (p - i);
+}
+
+/*
+ * Brief: the light that the camera's curve turns into a value.
+ * Params: value - 0 to 255.
+ * Returns: the light, 1 is white.
+ */
+double toLight(double value) {
+    if (value >= 255)
+        return 1;
+    int i = 0;
+    while (i < 63 && CAMERA_CURVE[i + 1] <= value)
+        i++;
+    const int step = CAMERA_CURVE[i + 1] - CAMERA_CURVE[i];
+    return (i + (step > 0 ? (value - CAMERA_CURVE[i]) / step : 0)) / 64;
+}
+
+/* The way from light to the finished picture, for one picture. */
+class Look {
+  public:
+    /*
+     * Brief: set up the curve.
+     * Params: gain - how much brighter the whole picture gets, as a factor for light; brightest - the
+     *         light of the picture's bright end, before that.
+     */
+    Look(double gain, double brightest)
+        : mGain(gain), mReach(std::min(HDR_RANGE, gain * brightest)), mBase(toValue(KNEE)) {
+        /* Continue with the slope the camera's curve has at the knee, in levels per doubling of the light. */
+        const double slope = (toValue(KNEE * 1.3) - toValue(KNEE / 1.3)) / (2 * log2(1.3));
+        mStops = log2(std::max(mReach, 1.0) / KNEE);
+        mBend = std::max(0.0, slope * mStops / (255 - mBase) - 1);
+    }
+
+    /*
+     * Brief: the finished value for some light.
+     * Params: light - before the gain, 1 is the 0 EV frame's white.
+     * Returns: 0 to 255.
+     */
+    double value(double light) const {
+        light *= mGain;
+        if (light <= KNEE || mReach < 1.03)
+            return toValue(light);
+        const double t = std::min(1.0, log2(light / KNEE) / mStops);
+        return mBase + (255 - mBase) * (1 + mBend) * t / (1 + mBend * t);
+    }
+
+  private:
+    double mGain, mReach, mBase, mStops, mBend;
+};
+
+/*
+ * Brief: how much brighter a picture should be. The camera sets the exposure without knowing what is in the
+ *        picture. If much of it is black, all else comes out far too bright, and too dark next to a
+ *        lamp. So the whole picture is moved towards a usual brightness, but only part of the way.
+ * Params: middle - the median of the light; crowd - the light that all but KEY_OVER of the picture stay below.
+ * Returns: the factor for light.
+ */
+double keyGain(double middle, double crowd) {
+    const double value = toValue(middle);
+    double gain = 1;
+    if (value > KEY_HIGH)
+        gain = toLight(value + (KEY_HIGH - value) * KEY_SHARE) / middle;
+    else if (value < KEY_LOW)
+        gain = toLight(value + (KEY_LOW - value) * KEY_SHARE) / std::max(middle, 0.002);
+    if (crowd * gain > 1)
+        gain *= std::max(0.75, pow(crowd * gain, -0.35));
+    return std::min(GAIN_MAX, std::max(GAIN_MIN, gain));
+}
+
+/*
+ * Brief: how the light of one exposure becomes that of the reference: reference = factor * light + offset. The
+ *        offset is there because the camera takes a little too much off its darkest pictures. For each level
+ *        of the frame, the median of the reference at the same places is taken, where neither is clipped,
+ *        and a line is put through them. Red, green and blue each go through the camera's curve, so
+ *        each of them is a sample.
+ * Params: f - the frame; fdx/fdy - its shift (from align); ref - the reference, not shifted; expo - the
+ *         factor if nothing can be measured; light - receives the reference's light for the frame's 256
+ *         values, in LIGHT steps.
+ * Returns: the factor.
+ */
+double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double expo, uint16_t *light) {
+    const int w = ref.width, h = ref.height, cw = w / 2, ch = h / 2;
+    std::vector<uint32_t> hist(256 * 256, 0);
+    for (int y = 16; y < h - 16; y += 6)
+        for (int x = 16; x < w - 16; x += 6) {
+            const int fy = clampi(y + fdy, 0, h - 1), fx = clampi(x + fdx, 0, w - 1);
+            const size_t rc = (size_t)(y / 2) * cw + x / 2;
+            const size_t fc = (size_t)std::min(fy / 2, ch - 1) * cw + std::min(fx / 2, cw - 1);
+            const Rgb r = toRgb(ref.y[(size_t)y * w + x], ref.u[rc], ref.v[rc]);
+            const Rgb u = toRgb(f.y[(size_t)fy * w + fx], f.u[fc], f.v[fc]);
+            /* where one colour is clipped, the others are wrong, too */
+            if (std::max(std::max(r.r, r.g), r.b) > RESP_REF_MAX || std::max(std::max(u.r, u.g), u.b) >= 250)
+                continue;
+            hist[(size_t)u.r * 256 + r.r]++;
+            hist[(size_t)u.g * 256 + r.g]++;
+            hist[(size_t)u.b * 256 + r.b]++;
+        }
+    /* A line through the medians, the bright ones count more: they lead to what the reference can't show. */
+    double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    int levels = 0;
+    for (int u = 6; u < 250; u++) {
+        const uint32_t *row = &hist[(size_t)u * 256];
+        uint32_t all = 0, acc = 0;
+        for (int r = 0; r < 256; r++)
+            all += row[r];
+        if (all < RESP_MIN_SAMPLES)
+            continue;
+        int r = 0;
+        while (r < 255 && acc + row[r] < all / 2)
+            acc += row[r++];
+        const double med = r - 0.5 + (all / 2.0 - acc) / std::max(1u, row[r]);  /* inside the level */
+        if (med > RESP_REF_TRUST || med < 12)
+            continue;
+        const double x = toLight(u), y = toLight(med), k = sqrt((double)all) * (y + 0.02);
+        n += k;
+        sx += k * x;
+        sy += k * y;
+        sxx += k * x * x;
+        sxy += k * x * y;
+        levels++;
+    }
+    double factor = expo, offset = 0;
+    const double spread = n * sxx - sx * sx;
+    if (levels >= 12 && spread > 0) {
+        factor = (n * sxy - sx * sy) / spread;
+        offset = (sy - factor * sx) / n;
+        if (offset < -0.03 || offset > 0.1) {
+            offset = std::min(0.1, std::max(-0.03, offset));
+            factor = (sxy - offset * sx) / sxx;
+        }
+        if (factor < expo / 4 || factor > expo * 4) {
+            factor = expo;
+            offset = 0;
+        }
+    }
+    for (int v = 0; v < 256; v++)
+        light[v] = (uint16_t)std::min(65535.0, std::max(0.0, LIGHT * (factor * toLight(v) + offset)) + 0.5);
+    light[0] = 0;
+    return factor;
+}
+
+}  // namespace
+
+double balance(Frame *img) {
+    const int w = img->width, h = img->height, cw = w / 2;
+    uint32_t hist[256] = {}, samples = 0;
+    for (int y = 4; y < h; y += 8)
+        for (int x = 4; x < w; x += 8, samples++)
+            hist[img->y[(size_t)y * w + x]]++;
+    auto below = [&](double share) {
+        uint32_t sum = 0;
+        int i = 0;
+        while (i < 255 && sum + hist[i] < share * samples)
+            sum += hist[i++];
+        return toLight(i);
+    };
+    const double gain = keyGain(below(0.5), below(1 - KEY_OVER));
+    if (fabs(gain - 1) < 0.03)
+        return 1;
+    const Look look(gain, below(1 - HDR_BLOWN));
+    uint8_t luma[256];
+    int colour[256];  /* how much stronger the colours get, of 256 */
+    for (int v = 0; v < 256; v++) {
+        luma[v] = (uint8_t)clampi((int)lround(look.value(toLight(v))), 0, 255);
+        colour[v] = v ? std::min(256 * luma[v] / v, 512) : 256;
+    }
+    parallelFor(h / 2, [&](int first, int last) {
+        for (int cy = first; cy < last; cy++) {
+            uint8_t *y0 = &img->y[(size_t)(2 * cy) * w], *y1 = y0 + w;
+            uint8_t *u = &img->u[(size_t)cy * cw], *v = &img->v[(size_t)cy * cw];
+            for (int x = 0; x < cw; x++) {
+                const int g = colour[(y0[2 * x] + y0[2 * x + 1] + y1[2 * x] + y1[2 * x + 1]) >> 2];
+                u[x] = (uint8_t)clampi(128 + (((u[x] - 128) * g + 128) >> 8), 0, 255);
+                v[x] = (uint8_t)clampi(128 + (((v[x] - 128) * g + 128) >> 8), 0, 255);
+            }
+            for (int x = 0; x < 2 * w; x++)
+                y0[x] = luma[y0[x]];
+        }
+    });
+    return gain;
+}
+
+double clippedShare(const Frame &img) {
+    size_t all = 0, clipped = 0;
+    for (int y = 4; y < img.height; y += 8)
+        for (int x = 4; x < img.width; x += 8, all++)
+            clipped += img.y[(size_t)y * img.width + x] >= 250;
+    return all ? (double)clipped / all : 0;
+}
+
+namespace {
+
+/*
+ * Brief: fill parts of a picture from their surroundings: brightness and colours spread from the blocks around
+ *        into the gaps. Meant for even, very bright areas.
+ * Params: f - the picture, changed in place; sx/sy - its shift; gap - per block of LOW x LOW pixels of the
+ *         reference, 1 for those to fill; good - 1 for those the filling may come from; lw/lh - size of both.
  * Returns: nothing.
  */
-void learnResponse(const Frame &f, int fdx, int fdy, const Frame &ref, double expo, int32_t *map) {
-    const int w = ref.width, h = ref.height;
-    std::vector<uint32_t> hist(256 * 256, 0);
-    for (int y = 16; y < h - 16; y += 4)
-        for (int x = 16; x < w - 16; x += 4) {
-            const int r = ref.y[(size_t)y * w + x];
-            if (r < RESP_REF_MIN || r > RESP_REF_MAX)
-                continue;
-            const int u = f.y[(size_t)clampi(y + fdy, 0, h - 1) * w + clampi(x + fdx, 0, w - 1)];
-            if (u >= 252)  /* the frame itself is clipped here */
-                continue;
-            hist[(size_t)u * 256 + r]++;
+void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer<uint8_t> &good, int lw, int lh) {
+    const int w = f->width, h = f->height, cw = w / 2, ch = h / 2;
+    struct Block { float y, u, v, n; };
+    std::vector<Block> now((size_t)lw * lh, Block{ 0, 0, 0, 0 });
+    std::vector<int> open;
+    for (int by = 0; by < lh; by++)
+        for (int bx = 0; bx < lw; bx++) {
+            const int i = by * lw + bx;
+            if (gap[i]) {
+                open.push_back(i);
+            } else if (good[i]) {
+                Block &b = now[i];
+                for (int k = 0; k < 16; k++) {
+                    const int x = clampi(bx * LOW + 2 * (k & 3) + sx, 0, w - 1), y = clampi(by * LOW + 2 * (k >> 2) + sy, 0, h - 1);
+                    const size_t q = (size_t)std::min(y / 2, ch - 1) * cw + std::min(x / 2, cw - 1);
+                    b.y += f->y[(size_t)y * w + x] / 16.0f;
+                    b.u += f->u[q] / 16.0f;
+                    b.v += f->v[q] / 16.0f;
+                }
+                b.n = 1;
+            }
         }
-    /* Median reference luma per frame luma level, where there are enough samples. */
-    int med[256];
-    bool valid[256];
-    int lo = -1, hi = -1;
-    for (int u = 0; u < 256; u++) {
-        const uint32_t *row = &hist[(size_t)u * 256];
-        uint32_t n = 0;
-        for (int r = 0; r < 256; r++)
-            n += row[r];
-        valid[u] = u > 0 && n >= RESP_MIN_SAMPLES;
-        med[u] = 0;
-        if (!valid[u])
+    /* From the edges inwards, then a few rounds more to even it out. */
+    const std::vector<int> all(open);
+    for (int round = 0, more = 0; round < 400 && more < 24; round++) {
+        std::vector<std::pair<int, Block>> next;
+        const std::vector<int> &these = open.empty() ? all : open;
+        more += open.empty();
+        for (int i : these) {
+            const int bx = i % lw, by = i / lw;
+            Block s = { 0, 0, 0, 0 };
+            for (int j = std::max(0, by - 1); j <= std::min(lh - 1, by + 1); j++)
+                for (int k = std::max(0, bx - 1); k <= std::min(lw - 1, bx + 1); k++) {
+                    const Block &b = now[(size_t)j * lw + k];
+                    s.y += b.y * b.n;
+                    s.u += b.u * b.n;
+                    s.v += b.v * b.n;
+                    s.n += b.n;
+                }
+            if (s.n > 0)
+                next.push_back({ i, { s.y / s.n, s.u / s.n, s.v / s.n, 1 } });
+        }
+        if (next.empty())
+            break;  /* nothing around to fill it from */
+        for (const auto &b : next)
+            now[b.first] = b.second;
+        open.erase(std::remove_if(open.begin(), open.end(), [&](int i) { return now[i].n > 0; }), open.end());
+    }
+    /* Into the picture, smoothly between the blocks' centres. */
+    auto at = [&](float x, float y, int bx, int by) {
+        const float px = (x + 0.5f) / LOW - 0.5f, py = (y + 0.5f) / LOW - 0.5f;
+        const int x0 = clampi((int)floorf(px), 0, lw - 1), y0 = clampi((int)floorf(py), 0, lh - 1);
+        const int x1 = std::min(x0 + 1, lw - 1), y1 = std::min(y0 + 1, lh - 1);
+        const float fx = std::min(1.0f, std::max(0.0f, px - x0)), fy = std::min(1.0f, std::max(0.0f, py - y0));
+        Block s = { 0, 0, 0, 0 };
+        const int from[4] = { y0 * lw + x0, y0 * lw + x1, y1 * lw + x0, y1 * lw + x1 };
+        const float part[4] = { (1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy };
+        for (int k = 0; k < 4; k++) {
+            const Block &b = now[from[k]];
+            const float p = part[k] * b.n;
+            s.y += p * b.y;
+            s.u += p * b.u;
+            s.v += p * b.v;
+            s.n += p;
+        }
+        if (s.n < 0.001f)
+            return now[(size_t)by * lw + bx];
+        return Block{ s.y / s.n, s.u / s.n, s.v / s.n, 1 };
+    };
+    for (int i : all) {
+        const int bx = i % lw, by = i / lw;
+        if (now[i].n == 0)
             continue;
-        uint32_t acc = 0;
-        int r = 0;
-        while (r < 255 && acc + row[r] < n / 2)
-            acc += row[r++];
-        med[u] = r;
-        if (lo < 0)
-            lo = u;
-        hi = u;
-    }
-    if (lo < 0) {  /* nothing to learn from: gamma-law model of the nominal exposure */
-        const double c = pow(expo, 1.0 / 2.2);
-        for (int u = 0; u < 256; u++)
-            map[u] = (int32_t)lround(16.0 * u * c);
-        return;
-    }
-    /* Non-decreasing over the measured levels, gaps interpolated, ends extended. */
-    int prev = lo;
-    for (int u = lo; u <= hi; u++) {
-        if (!valid[u])
-            continue;
-        if (med[u] < med[prev])
-            med[u] = med[prev];
-        for (int k = prev + 1; k < u; k++)  /* interpolate a gap */
-            med[k] = med[prev] + (med[u] - med[prev]) * (k - prev) / (u - prev);
-        prev = u;
-    }
-    for (int u = 0; u < 256; u++) {
-        double e;
-        if (u < lo)
-            e = 16.0 * med[lo] * u / lo;
-        else if (u > hi)
-            e = 16.0 * med[hi] * u / hi;
-        else
-            e = 16.0 * med[u];
-        map[u] = (int32_t)lround(e);
-        if (u > 0 && map[u] < map[u - 1])
-            map[u] = map[u - 1];
+        for (int y = 0; y < LOW; y++)
+            for (int x = 0; x < LOW; x++) {
+                const int px = bx * LOW + x + sx, py = by * LOW + y + sy;
+                if (px < 0 || py < 0 || px >= w || py >= h)
+                    continue;
+                const Block b = at((float)(bx * LOW + x), (float)(by * LOW + y), bx, by);
+                f->y[(size_t)py * w + px] = (uint8_t)clampi((int)lroundf(b.y), 0, 255);
+                const size_t q = (size_t)(py / 2) * cw + px / 2;
+                if (!(px & 1) && !(py & 1) && py / 2 < ch && px / 2 < cw) {
+                    f->u[q] = (uint8_t)clampi((int)lroundf(b.u), 0, 255);
+                    f->v[q] = (uint8_t)clampi((int)lroundf(b.v), 0, 255);
+                }
+            }
     }
 }
 
 }  // namespace
 
-void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out) {
+void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
     out->width = w;
     out->height = h;
-    if (count != 3 || cw < 16) {
+    if (count < 2 || count > 3 || cw < 16) {
         /* Not a full bracket: keep the first frame as it is. */
         *out = frames[0];
         return;
     }
+    const bool lit = count > 2;  /* there is a +2 EV frame */
     out->y.resize((size_t)w * h);
     out->u.resize((size_t)cw * ch);
     out->v.resize((size_t)cw * ch);
@@ -1061,12 +1674,16 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
         t = t < 0 ? 0 : (t > 1 ? 1 : t);
         return t * t * (3 - 2 * t);
     };
-    uint8_t raw[3][256];  /* -2 EV, reference, +2 EV; twice the reference's usual weight is 255 */
+    /*
+     * -2 EV, reference, +2 EV; twice the reference's usual weight is 255. The first two go by the
+     * brightest colour: once red clips, warm light turns pale, long before its luma is at white.
+     */
+    uint8_t raw[3][256];
     for (int v = 0; v < 256; v++) {
         const double l = v / 255.0;
-        raw[0][v] = (uint8_t)lround(255 * smooth(0.70, 0.98, l));
-        raw[1][v] = (uint8_t)lround(127.5 * (1.0 - 0.9 * smooth(0.88, 0.99, l)));
-        raw[2][v] = (uint8_t)lround(191 * smooth(0.30, 0.02, l));
+        raw[0][v] = (uint8_t)lround(255 * smooth(0.80, 0.96, l));
+        raw[1][v] = (uint8_t)lround(127.5 * (1.0 - smooth(0.88, 0.97, l)));
+        raw[2][v] = lit ? (uint8_t)lround(191 * smooth(0.30, 0.02, l)) : 0;
     }
 
     /* Low-resolution guide: mean reference luma of each LOW x LOW block. */
@@ -1075,13 +1692,77 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
     Buffer<uint8_t> guide;
     blockLuma(frames[1].y.data(), w, h, &guide);
 
+    /* One scale: the light of each frame's values, as the reference would have it. */
+    uint16_t light[3][256] = {};
+    parallelFor(lit ? 2 : 1, [&](int first, int last) {
+        for (int i = first; i < last; i++)
+            fitExposure(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : lit ? 4.0 : 8.0, light[2 * i]);
+    }, 1);
+    for (int v = 0; v < 256; v++)
+        light[1][v] = (uint16_t)lround(LIGHT * toLight(v));
+
     /* Raw weights of each block, from its luma. */
-    Buffer<uint8_t> wmap[3], tmp[3];
+    Buffer<uint8_t> wmap[3], tmp[3], peaks(ln);  /* peaks: the brightest colour of each block */
     for (int i = 0; i < 3; i++) {
         wmap[i].resize(ln);
         tmp[i].resize(ln);
+        parallelFor(lh, [&, i](int y0, int y1) {
+            for (int by = y0; by < y1; by++)
+                for (int bx = 0; bx < lw; bx++) {
+                    const int g = guide[(size_t)by * lw + bx];
+                    int peak = g;
+                    if (i < 2 && g > 90) {
+                        /* the block's brightest colour, from every other chroma sample */
+                        int u = 0, v = 0;
+                        for (int n = 0; n < 4; n++) {
+                            const size_t p = (size_t)std::min(by * LOW / 2 + 2 * (n >> 1), ch - 1) * cw +
+                                             std::min(bx * LOW / 2 + 2 * (n & 1), cw - 1);
+                            u += frames[1].u[p];
+                            v += frames[1].v[p];
+                        }
+                        const Rgb c = toRgb(g, (u + 2) >> 2, (v + 2) >> 2);
+                        peak = std::max(std::max(c.r, c.g), c.b);
+                    }
+                    wmap[i][(size_t)by * lw + bx] = raw[i][peak];
+                    if (i == 0)
+                        peaks[(size_t)by * lw + bx] = (uint8_t)peak;
+                }
+        }, 32);
+    }
+
+    /*
+     * Where something moved between the exposures, only the reference counts: its light and that of the
+     * others have to agree, or, where it is clipped, theirs has to be at least that bright.
+     */
+    for (int i = 0; i < 3; i += 2) {
+        if (i == 2 && !lit)
+            break;
+        Buffer<uint8_t> low, moved(ln), gap(ln), good(ln);
+        movedLuma(frames[i], dx[i], dy[i], &low);
+        size_t gaps = 0;
+        for (size_t j = 0; j < ln; j++) {
+            const int r = light[1][guide[j]], e = light[i][low[j]];
+            const int noise = LIGHT / 100;  /* and rounding, in the dark */
+            const bool clipped = peaks[j] >= RESP_REF_MAX;
+            gap[j] = clipped && low[j] < 250 && e < GAP_LIGHT * r;
+            good[j] = clipped;
+            gaps += gap[j];
+            moved[j] = !clipped && low[j] < 245 && abs(e - r) > MOVED_LIGHT * std::max(e, r) + noise;
+        }
+        widen(&moved, lw, lh);
         for (size_t j = 0; j < ln; j++)
-            wmap[i][j] = raw[i][guide[j]];
+            if (moved[j])
+                wmap[i][j] = 0;
+        if (i == 0 && gaps > 0) {
+            /* Something was in front of a bright area only in the dark picture: that comes from around it. */
+            widen(&gap, lw, lh);
+            widen(&gap, lw, lh);
+            for (size_t j = 0; j < ln; j++) {
+                gap[j] &= good[j];
+                good[j] &= !gap[j];
+            }
+            fillGaps(&frames[0], dx[0], dy[0], gap, good, lw, lh);
+        }
     }
 
     /*
@@ -1127,38 +1808,54 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
         wmap[2][j] = share(d, a, b);
     }
 
-    /*
-     * One brightness scale: each frame's luma as reference-equivalent luma
-     * (x16, see learnResponse); the reference maps to itself.
-     */
-    uint16_t eFrame[2][256];  /* of the -2 EV and of the +2 EV frame */
-    parallelFor(2, [&](int first, int last) {
-        for (int i = first; i < last; i++) {
-            int32_t learned[256];
-            learnResponse(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : 4.0, learned);
-            for (int v = 0; v < 256; v++)
-                eFrame[i][v] = (uint16_t)std::min(learned[v], 65535);
+    /* How bright the scene is: from the reference where it isn't clipped, above that from the dark frame. */
+    const int step = 16;
+    std::vector<uint32_t> hist(65536 / step, 0);
+    uint32_t samples = 0, over = 0;
+    for (int y = 4; y < h; y += 8)
+        for (int x = 4; x < w; x += 8, samples++) {
+            const int v = frames[1].y[(size_t)y * w + x];
+            int e = light[1][v];
+            if (v >= 225)
+                e = std::max(e, (int)light[0][frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)]]);
+            over += e > LIGHT;
+            hist[e / step]++;
         }
-    }, 1);
+    /* The light that a share of the picture stays below. */
+    auto below = [&](double share) {
+        uint32_t sum = 0;
+        size_t i = 0;
+        while (i + 1 < hist.size() && sum + hist[i] < share * samples)
+            sum += hist[i++];
+        return (i + 0.5) * step / LIGHT;
+    };
+    const double gain = keyGain(below(0.5), below(1 - KEY_OVER)), brightest = below(1 - HDR_BLOWN);
+    const Look look(gain, brightest);
+    if (info) {
+        info->range = brightest;
+        info->bright = (double)over / samples;
+        info->gain = gain;
+    }
 
-    /*
-     * Highlight curve, from reference-equivalent luma to output luma: linear
-     * light up to HDR_KNEE unchanged (so midtones stay exactly as the normal
-     * shot), above it a Reinhard roll-off towards white (slope 1 at the knee):
-     * the reference's white lands near luma 224, twice as bright near 240,
-     * four times near 248, so the -2 EV frame's highlight detail keeps room.
-     */
-    const int emax = std::max({ (int)eFrame[0][255], (int)eFrame[1][255], 16 * 255 });
-    const int knee = (int)(16 * 255 * pow(HDR_KNEE, 1 / 2.2));
-    Buffer<uint8_t> tone((size_t)emax + 1);
+    /* The finished values for all light, and what the camera alone makes of it. */
+    const int emax = std::max({ (int)light[0][255], (int)light[2][255], LIGHT });
+    Buffer<uint8_t> tone((size_t)emax + 1), plain((size_t)LIGHT + 1);
     parallelFor(emax + 1, [&](int first, int last) {
-        for (int e = first; e < last; e++) {
-            const double lin = pow(e / (16.0 * 255.0), 2.2);
-            const double x = (lin - HDR_KNEE) / (1.0 - HDR_KNEE);
-            const double t = lin <= HDR_KNEE ? lin : HDR_KNEE + (1.0 - HDR_KNEE) * x / (1.0 + x);
-            tone[e] = (uint8_t)clampi((int)lround(255.0 * pow(t, 1.0 / 2.2)), 0, 255);
-        }
+        for (int e = first; e < last; e++)
+            tone[e] = (uint8_t)clampi((int)lround(look.value((double)e / LIGHT)), 0, 255);
     }, 1024);
+    for (int e = 0; e <= LIGHT; e++)
+        plain[e] = (uint8_t)lround(toValue((double)e / LIGHT));
+    /* For each finished value the light the camera would need for it, and how much the colours turn pale, of 256. */
+    int needed[256], palest[256];
+    /* 2^20 / v, dividing takes long. */
+    int32_t part[256];
+    for (int v = 0; v < 256; v++)
+        part[v] = (1 << 20) / std::max(v, 1);
+    for (int v = 0; v < 256; v++) {
+        needed[v] = (int)lround(LIGHT * toLight(v));
+        palest[v] = (int)lround(256 * (HDR_PALE + (1 - HDR_PALE) * smooth(HDR_PALE_FROM, 253.0, v)));
+    }
 
     /*
      * Blend, 2x2 pixels (one chroma sample) at a time, with joint bilateral
@@ -1175,8 +1872,8 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
          * their weights of the +2 EV frame.
          */
         Buffer<uint8_t> nodes(12 * (size_t)cw), moved(2 * 6 * (size_t)cw), means(4 * (size_t)cw);
-        Buffer<uint16_t> levels(8 * 2 * (size_t)cw);
-        Buffer<float> shares(2 * (size_t)cw);
+        Buffer<uint16_t> levels(8 * 2 * (size_t)cw), parts(2 * (size_t)cw);
+        uint16_t *wd = parts.data(), *wb = wd + cw;
         uint8_t *node[12], *row[6], *mean[4];
         uint16_t *level[8];
         for (int k = 0; k < 12; k++)
@@ -1199,7 +1896,15 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
             }
             /* The frames' rows, moved into place, with their luma on the common scale. */
             Exposure ex[3];
+            const uint8_t *cu[3], *cv[3];  /* their colours */
             for (int i = 0; i < 3; i++) {
+                if (i == 2 && !lit) {
+                    ex[2] = ex[1];  /* its weight is 0 */
+                    mean[2] = mean[1];
+                    cu[2] = cu[1];
+                    cv[2] = cv[1];
+                    break;
+                }
                 const uint8_t *y0 = &frames[i].y[(size_t)clampi(2 * cy + dy[i], 0, h - 1) * w];
                 const uint8_t *y1 = &frames[i].y[(size_t)clampi(2 * cy + 1 + dy[i], 0, h - 1) * w];
                 const size_t crow = (size_t)clampi(cy + dy[i] / 2, 0, ch - 1) * cw;
@@ -1214,29 +1919,73 @@ void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *o
                     y1 = m[1];
                     u = m[2];
                     v = m[2] + cw;
-                    mapRow(y0, eFrame[i / 2], w, level[2 * i]);
-                    mapRow(y1, eFrame[i / 2], w, level[2 * i + 1]);
-                } else {
-                    times16Row(y0, w, level[2]);
-                    times16Row(y1, w, level[3]);
                 }
+                mapRow(y0, light[i], w, level[2 * i]);
+                mapRow(y1, light[i], w, level[2 * i + 1]);
                 halveRows(y0, y1, mean[i], cw);
-                ex[i] = { level[2 * i], level[2 * i + 1], mean[i], u, v };
+                ex[i] = { level[2 * i], level[2 * i + 1] };
+                cu[i] = u;
+                cv[i] = v;
             }
-            float *su = shares.data(), *sv = su + cw;
-            blendRow(mean[1], node, Distance(cy), range, ex, cw, level[6], level[7], su, sv);
-            /* the highlight curve, then the colours: scaled by the output luma, so they keep their saturation */
+            atLeastRow(level[2], light[1][RESP_REF_MAX], w, level[0]);
+            atLeastRow(level[3], light[1][RESP_REF_MAX], w, level[1]);
+            blendRow(mean[1], node, Distance(cy), range, ex, cw, level[6], level[7], wd, wb);
+            /* the highlight curve */
             uint8_t *o0 = &out->y[(size_t)(2 * cy) * w], *o1 = o0 + w;
-            curveRow(level[6], knee, tone.data(), w, o0);
-            curveRow(level[7], knee, tone.data(), w, o1);
+            for (int x = 0; x < w; x++) {
+                o0[x] = tone[level[6][x]];
+                o1[x] = tone[level[7][x]];
+            }
             halveRows(o0, o1, mean[3], cw);
-            colourRow(su, mean[3], cw, &out->u[(size_t)cy * cw]);
-            colourRow(sv, mean[3], cw, &out->v[(size_t)cy * cw]);
+            /*
+             * Colours: red, green and blue are turned into light, each for itself, and blended there. They mostly
+             * become what the camera would show at an exposure at which it had the finished brightness, so
+             * they stay strong. The rest goes through the curve like the brightness, which makes them
+             * pale; shortly before white they have to be.
+             */
+            uint8_t *ou = &out->u[(size_t)cy * cw], *ov = &out->v[(size_t)cy * cw];
+            for (int x = 0; x < cw; x++) {
+                const Rgb r = toRgb(mean[1][x], cu[1][x], cv[1][x]);
+                int e[3] = { light[1][r.r], light[1][r.g], light[1][r.b] };
+                if (wd[x] | wb[x]) {
+                    const int own = 4096 - wd[x] - wb[x];
+                    for (int &q : e)
+                        q *= own;
+                    if (wd[x]) {
+                        const Rgb d = toRgb(mean[0][x], cu[0][x], cv[0][x]);
+                        e[0] += light[0][d.r] * wd[x];
+                        e[1] += light[0][d.g] * wd[x];
+                        e[2] += light[0][d.b] * wd[x];
+                    }
+                    if (wb[x]) {
+                        const Rgb b = toRgb(mean[2][x], cu[2][x], cv[2][x]);
+                        e[0] += light[2][b.r] * wb[x];
+                        e[1] += light[2][b.g] * wb[x];
+                        e[2] += light[2][b.b] * wb[x];
+                    }
+                    for (int &q : e)
+                        q >>= 12;
+                }
+                const int y = mean[3][x], own = std::max((77 * e[0] + 150 * e[1] + 29 * e[2]) >> 8, 8);
+                const float same = (float)needed[y] / own;  /* the exposure it would take */
+                int su = 0, sv = 0;  /* colours as shares of the brightness, in 1/4096 */
+                for (int way = 0; way < 2; way++) {
+                    int c[3];
+                    for (int q = 0; q < 3; q++)
+                        c[q] = way ? tone[std::min(e[q], emax)] : plain[std::min((int)(e[q] * same), LIGHT)];
+                    const int g = std::max((77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8, 8), count = way ? palest[y] : 256 - palest[y];
+                    su += ((c[2] - g) * part[g] >> 8) * count;
+                    sv += ((c[0] - g) * part[g] >> 8) * count;
+                }
+                ou[x] = (uint8_t)clampi(128 + ((((su >> 8) * y >> 4) * 144 + 32768) >> 16), 0, 255);
+                ov[x] = (uint8_t)clampi(128 + ((((sv >> 8) * y >> 4) * 183 + 32768) >> 16), 0, 255);
+            }
         }
     });
 
     /* The blend keeps the normal shot's shadows (only cleaner): lift them locally. */
-    nightToneMap(out, HDR_LIFT);
+    if (lift > 0)
+        nightToneMap(out, lift);
 }
 
 namespace {

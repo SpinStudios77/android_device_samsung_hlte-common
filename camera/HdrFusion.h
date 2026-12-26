@@ -18,8 +18,7 @@
  * HDR still capture for the Note 3 camera HAL.
  *
  * In Samsung's HDR shot mode the stock HAL returns an AE bracket (-2, 0, +2 EV)
- * as three uncompressed YUV 4:2:2 frames and leaves the merge to the camera
- * app. These functions do that merge: align the frames, blend them with
+ * as uncompressed YUV 4:2:2 frames and leaves the merge to the camera app. These functions do that merge: align the frames, blend them with
  * smooth well-exposedness weights (exposure fusion) and encode one JPEG.
  */
 
@@ -141,12 +140,27 @@ class NightMerger {
      */
     int finish(Frame *out, bool night);
 
+    /*
+     * Brief: like finish(), but only the average, without any noise reduction or look.
+     * Params: out - receives the merged image.
+     * Returns: how many frames went into the merge.
+     */
+    int average(Frame *out);
+
+    /*
+     * Brief: shift of a frame that doesn't go into the sums, like one at another exposure.
+     * Params: f - the frame; dx/dy - out: see Aligner::shiftOf().
+     * Returns: nothing.
+     */
+    void shiftOf(const Frame &f, int *dx, int *dy) const { mAligner.shiftOf(f, dx, dy); }
+
   private:
     Frame mRef;
     Aligner mAligner;
     int mFrames = 0;
     Buffer<uint16_t> mSumY, mSumU, mSumV;       /* per pixel / chroma sample */
     Buffer<uint8_t> mCount;                     /* frames used, per 2x2 block */
+    Buffer<uint8_t> mLow;                       /* the reference's luma, a mean per 8x8 pixels */
 };
 
 /*
@@ -163,6 +177,8 @@ void nightToneMap(Frame *img, double lift);
 /*
  * Brief: chroma noise reduction: cross-bilateral smoothing of U and V guided by
  *        the luma, so colour blotches average out without bleeding across edges.
+ *        A second pass at an eighth of the size takes care of faint patches that
+ *        are a hundred pixels wide.
  * Params: img - the image, changed in place; radius - chroma samples each way
  *         (1..16, one chroma sample = 2 pixels); sigma - luma difference at
  *         which two areas stop sharing colour.
@@ -190,8 +206,9 @@ double estimateNoise(const Frame &img);
 /*
  * Brief: multi-scale luma noise reduction: the blotchy noise a few pixels wide
  *        is smoothed at half and quarter resolution (edge-preserving, range set
- *        from each level's measured noise) and only the changes are added back,
- *        so fine detail is untouched.
+ *        from each level's measured noise, for every brightness) and only the
+ *        changes are added back. The grain of single pixels is only softened, so
+ *        fine detail stays.
  * Params: img - the image, changed in place; strength - filter range in units
  *         of the measured noise (0 turns it off; ~1.5-3 is useful).
  * Returns: nothing.
@@ -211,15 +228,40 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
 /*
  * Brief: exposure fusion of an aligned bracket, guided by the 0 EV frame: it is
  *        kept in the midtones, the -2 EV frame replaces it smoothly near
- *        clipping and the +2 EV frame near black. The frames are blended in
- *        one brightness scale learned from the bracket itself, highlights are
- *        rolled off with a smooth curve and the shadows lifted locally.
- * Params: frames/count - the bracket (same size), in the order -2, 0, +2 EV
- *         when count is 3 (any other count copies frames[0]);
- *         dx/dy - offsets from align(); out - receives the fused image.
+ *        clipping and the +2 EV frame near black. The frames are
+ *        blended in one light scale learned from the bracket itself, for each
+ *        colour. The whole picture gets a brightness that suits all of it (the
+ *        camera mostly looks at the middle), the highlights are rolled off with
+ *        a smooth curve that ends where the scene's brightest areas are, and the
+ *        shadows are lifted locally.
+ * Params: frames/count - the bracket (same size; the dark one may be changed), in the order -2, 0, +2 EV
+ *         when count is 3, a dark one and the 0 EV one when it is 2 (any other count copies frames[0]); dx/dy -
+ *         offsets from align(); out - receives the fused image; info - if not
+ *         null, receives what was measured, for the log; lift - how much the
+ *         shadows are lifted (see nightToneMap), 0 leaves them alone.
  * Returns: nothing.
  */
-void fuse(const Frame *frames, int count, const int *dx, const int *dy, Frame *out);
+struct FuseInfo {
+    double range = 1;        /* the scene's bright end in linear light; 1 is the white of the 0 EV frame */
+    double bright = 0;       /* share of the picture that is brighter than that white, 0..1 */
+    double gain = 1;         /* how much brighter the whole picture was made, in linear light */
+};
+void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info = nullptr,
+          double lift = 0);
+
+/*
+ * Brief: give a picture that needs no merging the overall brightness that fuse() would give it.
+ * Params: img - the image, changed in place.
+ * Returns: how much brighter it was made, in linear light.
+ */
+double balance(Frame *img);
+
+/*
+ * Brief: how much of a picture is so bright that a darker one would show more.
+ * Params: img - the image.
+ * Returns: the share of clipped pixels, 0..1.
+ */
+double clippedShare(const Frame &img);
 
 /* What the EXIF of a merged (HDR / night) shot says. */
 struct ExifInfo {

@@ -26,9 +26,13 @@
 // #define LOG_PARAMETERS
 
 #define LOG_TAG "CameraWrapper"
+#include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -51,6 +55,7 @@
 #include <CameraParameters.h>
 
 #include "HdrFusion.h"
+#include "VideoDenoise.h"
 
 using android::VideoNativeHandleMetadata;
 using android::hardware::camera::common::helper::CameraParameters;
@@ -59,6 +64,10 @@ static const char DIS_DISABLE[] = "disable";
 static const char KEY_DIS[] = "dis";
 static const char KEY_SUPPORTED_VIDEO_HIGH_FRAME_RATE_MODES[] = "video-hfr-values";
 static const char KEY_ZSL[] = "zsl";
+static const char KEY_METERING_HAL[] = "metering";
+static const char METERING_ALL[] = "matrix";
+static const char METERING_MIDDLE[] = "center";
+static const char NO_AREAS[] = "(0,0,0,0,0)";
 static const char ZSL_OFF[] = "off";
 static const char ZSL_ON[] = "on";
 
@@ -124,26 +133,50 @@ static struct hw_module_methods_t camera_module_methods = {
 #define LOW_LIGHT_DARK 1          /* a room in the evening and darker */
 #define LOW_LIGHT_DIM 3           /* a lit room; 0 is brighter, 2 means that the lamp is on */
 /*
- * Steadier photos in dim light, like "smart stabilization" of Samsung's camera app. The exposure
+ * Normal photos made of several pictures. The HAL's HDR shot takes a dark, a middle and a bright picture. If
+ * it is asked for more, the rest gets the normal exposure, the one the preview shows. So the wrapper asks for
+ * SMART_FRAMES: number 0 is about 3 EV darker than the photo, and from SMART_FIRST on they are the photo itself
+ * (measured; what the HAL's list of exposures says doesn't matter, only how long it is). What is clipped in the
+ * photo, like a lamp or the sky, comes from the dark one, so highlights keep their shape and colour without
+ * choosing a mode.
+ *
+ * In dim light the normal ones are put on top of each other (hdr::NightMerger), which takes the noise away.
+ * That allows a shorter exposure, like "smart stabilization" of Samsung's camera app: the exposure
  * program SHOT_MODE_SMART, together with "anti-shake", takes 1/33 s at most instead of 1/17 s and a
- * higher sensitivity for it, so a photo blurs half as much. The noise that comes with that is
- * averaged away: if the low light detection says it's dark, a photo is made of several pictures,
- * put on top of each other (hdr::NightMerger). They also collect more light together than one
- * long exposure did. persist.vendor.camera.steady=0 turns it off.
+ * higher sensitivity for it, so a photo blurs half as much.
+ *
+ * The pictures come uncompressed, which also saves the HAL's JPEG in between.
+ * persist.vendor.camera.steady=0 turns all of it off.
  */
 #define STEADY_PROP "persist.vendor.camera.steady"
 static const char KEY_SHOT_MODE[] = "shot-mode";
 static const char KEY_ANTI_SHAKE[] = "anti-shake";
 static const char SHOT_MODE_SMART[] = "10";
 static const char SHOT_MODE_NONE[] = "0";
-/* Pictures merged for one photo if it isn't quite dark; the HAL always takes NIGHT_FRAMES. */
-#define DIM_FRAMES 3
+/*
+ * The series: how many pictures, for normal photos, at night and for HDR. Number 0 is the dark one, 1 is only
+ * 1 EV darker and never used, 2 is 1 EV brighter and used for HDR, from SMART_FIRST on they are normal.
+ */
+#define SMART_FRAMES 6
+#define NIGHT_SERIES 7
+#define HDR_SERIES 4
+#define SMART_FIRST 3
+/* Pictures kept for a photo: the dark one and one of the normal ones, or all of them in dim light. */
+#define BRIGHT_FRAMES 2
+#define DIM_FRAMES (1 + SMART_FRAMES - SMART_FIRST)
+/* The share of clipped pixels from which on the dark one is used. */
+#define SMART_CLIPPED 0.0005
+/* How much dark areas are brightened (hdr::nightToneMap), and the share of a colour cast that is taken away. */
+#define SMART_LIFT 1.0
+#define HDR_LIFT 1.4
+#define NIGHT_LIFT 1.6
+#define PHOTO_WHITE_BALANCE 0.25
 static const char SCENE_MODE_HDR[] = "hdr";
 static const char SCENE_MODE_NIGHT[] = "night";
 
-/* Multi-frame still capture modes, chosen by the app through the scene mode; SHOT_STEADY by the wrapper, see STEADY_PROP. */
-enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT, SHOT_STEADY };
-static const char *const SHOT_NAME[] = { "Photo", "HDR", "Night", "Steady" };
+/* Multi-frame still capture modes, chosen by the app through the scene mode; SHOT_SMART by the wrapper, see STEADY_PROP. */
+enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT, SHOT_SMART };
+static const char *const SHOT_NAME[] = { "Photo", "HDR", "Night", "Smart" };
 static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 
 /*
@@ -152,9 +185,14 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
  * the compressed-image callback. The wrapper keeps them, and a worker thread
  * merges them (HdrFusion.cpp) and sends the app one JPEG instead.
  */
+/* What HDR photos are made of: a dark, a normal and a bright picture. The normal one is the reference. */
 #define HDR_FRAMES 3
-/* Reference (0 EV) frame of the -2, 0, +2 EV bracket. */
 #define HDR_REF_FRAME 1
+/*
+ * The HAL's list of exposures for an HDR shot, a text among its constants, and what follows it. It takes as many
+ * pictures as the list has entries. The wrapper puts a longer one there for normal photos, see set_exposures().
+ */
+static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRACKET ON";
 #define NIGHT_FRAMES 5
 /* Apertures in hundredths, as in the EXIF of the HAL's photos. */
 #define BACK_F_NUMBER 220
@@ -169,9 +207,10 @@ static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
  * thread; persist.vendor.camera.photo_nr=0 turns that off.
  */
 #define PHOTO_NR_STRENGTH 1.5
-#define PHOTO_CHROMA_RADIUS 8
+#define PHOTO_CHROMA_RADIUS 4
 #define HDR_NR_STRENGTH 1.5
-#define HDR_CHROMA_RADIUS 6
+#define HDR_CHROMA_RADIUS 4
+#define SMART_CHROMA_RADIUS 4
 #define NR_CHROMA_SIGMA 12.0
 /* Smallest picture that gets it (all front camera photo sizes from 1280x720 up). */
 #define PHOTO_NR_MIN_PIXELS (1280 * 720)
@@ -193,6 +232,7 @@ struct ShotCapture {
     bool armed = false;      /* a capture is collecting frames */
     int expected = 0;        /* frames the HAL will send */
     int owed = 0;            /* HAL frames of this capture not seen yet (swallowed) */
+    int series = 0;          /* all frames of a series with a dark one and unused ones, 0 for other captures */
     int received = 0;        /* frames kept so far */
     int width = 0;           /* picture size */
     int height = 0;
@@ -217,6 +257,14 @@ static ShotCapture gShot;
 static std::mutex gVideoLock;
 static bool gVideoMetadata = false;  /* the HAL sends such structs, not pictures */
 static std::map<VideoNativeHandleMetadata *, native_handle_t *> gVideoHandles;  /* frames under way, the HAL's handle */
+
+/*
+ * Noise reduction of videos up to 1080p at 30 pictures per second, see VideoDenoise.h.
+ * persist.vendor.camera.video_nr=0 turns it off.
+ */
+#define VIDEO_NR_PROP "persist.vendor.camera.video_nr"
+static std::mutex gVideoNrLock;
+static hdr::VideoDenoiser gVideoNr;
 
 /*
  * Module API 2.4 (the devices stay HALv1) so that the provider offers
@@ -429,6 +477,83 @@ static int check_vendor_module()
 }
 
 /*
+ * Brief: find a text among the constants of the HAL.
+ * Params: text - the text; size - its bytes, with what has to follow it.
+ * Returns: where it is in memory, or NULL if it isn't there exactly once.
+ */
+static char *hal_constant(const char *text, size_t size)
+{
+    struct Search {
+        const char *text;
+        size_t size;
+        const char *hal;     /* where the HAL is loaded */
+        char *found;
+        int count;
+    } search = { text, size, NULL, NULL, 0 };
+    Dl_info info;
+    if (!gVendorModule || !dladdr(gVendorModule->common.methods, &info))
+        return NULL;
+    search.hal = (const char *)info.dli_fbase;
+    dl_iterate_phdr([](struct dl_phdr_info *lib, size_t, void *data) {
+        Search *s = (Search *)data;
+        bool ours = false;
+        for (int i = 0; i < lib->dlpi_phnum; i++)
+            ours = ours || (lib->dlpi_phdr[i].p_type == PT_LOAD &&
+                            (const char *)(lib->dlpi_addr + (lib->dlpi_phdr[i].p_vaddr & -(ElfW(Addr))getpagesize())) == s->hal);
+        for (int i = 0; ours && i < lib->dlpi_phnum; i++) {
+            const ElfW(Phdr) &part = lib->dlpi_phdr[i];
+            if (part.p_type != PT_LOAD || !(part.p_flags & PF_R) || part.p_filesz < s->size)
+                continue;
+            char *from = (char *)(lib->dlpi_addr + part.p_vaddr), *end = from + part.p_filesz;
+            while ((from = (char *)memmem(from, end - from, s->text, s->size)) != NULL) {
+                s->found = from++;
+                s->count++;
+            }
+        }
+        return ours ? 1 : 0;
+    }, &search);
+    return search.count == 1 ? search.found : NULL;
+}
+
+/*
+ * Brief: choose how many pictures the HAL takes for an HDR shot. It has that as a fixed text, "-2,0,2", which it
+ *        reads each time it gets parameters while HDR is on; its code copes with any list. The longer
+ *        text reaches into the one after it, for the low-light shot, so the HAL's own come back before anything
+ *        else is chosen. They lie in a part of the library without code; only this process' copy changes.
+ * Params: pictures - length of the series (up to 8), 0 for what the HAL has.
+ * Returns: true if it takes that many now.
+ */
+static bool set_exposures(int pictures)
+{
+    static_assert(2 * NIGHT_SERIES <= sizeof(HAL_EXPOSURES), "has to fit over the HAL's texts");
+    static char *where = NULL;
+    static bool searched = false;
+    static int now = 0;
+    if (!searched) {
+        searched = true;
+        where = hal_constant(HAL_EXPOSURES, sizeof(HAL_EXPOSURES));
+        if (where) {
+            char *page = (char *)((uintptr_t)where & -(uintptr_t)getpagesize());
+            if (mprotect(page, where + sizeof(HAL_EXPOSURES) - page, PROT_READ | PROT_WRITE)) {
+                ALOGE("%s: can't change the HAL's exposures: %s", __FUNCTION__, strerror(errno));
+                where = NULL;
+            }
+        } else {
+            ALOGW("%s: the HAL's exposures are not where they should be", __FUNCTION__);
+        }
+    }
+    if (where && pictures != now) {
+        memcpy(where, HAL_EXPOSURES, sizeof(HAL_EXPOSURES));
+        for (int i = 0; i < 2 * pictures; i++)
+            where[i] = i & 1 ? ',' : '0';
+        if (pictures > 0)
+            where[2 * pictures - 1] = 0;
+        now = pictures;
+    }
+    return now == pictures;
+}
+
+/*
  * The sizes an app chose while the back camera works with others, see setup_video(); empty if they
  * are the same. The app has to get its own sizes back, or the media recorder stops.
  */
@@ -437,6 +562,8 @@ static std::string gAppParams;  /* everything the app set for the back camera */
 static bool gSteady = false;    /* the app wants the stabilizer, and it's possible */
 static bool gSteadyOn = false;  /* the running preview is set up for it, see send_parameters() */
 static bool gSmart = false;     /* photos get the exposure program for dim light, see STEADY_PROP */
+static bool gHdrSeries = false;    /* the HDR mode takes HDR_SERIES pictures, not the HAL's own three */
+static bool gNightSeries = false;  /* the night mode takes a series with a dark picture, too */
 static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
 
 static char *camera_fixup_getparams(int id, const char *settings)
@@ -578,6 +705,61 @@ static void setup_video(CameraParameters &params, int id, bool video, bool callb
         params.set(CameraParameters::KEY_VIDEO_STABILIZATION, CameraParameters::TRUE);
 }
 
+/*
+ * Brief: how often per second lamps flicker here, by the country's power grid. The HAL can find out
+ *        itself ("auto"), but begins with exposures for 60 Hz and only changes them once it is sure,
+ *        so in most of the world bright bands would run through pictures and videos at first.
+ * Params: none.
+ * Returns: "50hz" or "60hz", or "auto" if the country isn't known or has both, like Japan.
+ */
+static const char *grid_frequency()
+{
+    /* Countries with 60 Hz. Those with both, like Japan, are left to the HAL. */
+    static const char SIXTY[] = " ag ai as aw bm br bs bz ca co cr cu do ec gt gu gy hn ht kn kr ky mp ms mx ni pa pe ph pr pw sa sr sv "
+                                "tc tt tw um us ve vg vi ";
+    static const char BOTH[] = " jp lr ";
+    char value[PROPERTY_VALUE_MAX];
+    /* The network's country, then the SIM's; for two SIMs they are lists. */
+    for (const char *name : { "gsm.operator.iso-country", "gsm.sim.operator.iso-country" }) {
+        property_get(name, value, "");
+        const char *c = value;
+        while (*c == ',')
+            c++;
+        if (!isalpha(c[0]) || !isalpha(c[1]))
+            continue;
+        const char country[] = { ' ', (char)tolower(c[0]), (char)tolower(c[1]), ' ', 0 };
+        return strstr(BOTH, country) ? CameraParameters::ANTIBANDING_AUTO :
+               strstr(SIXTY, country) ? CameraParameters::ANTIBANDING_60HZ : CameraParameters::ANTIBANDING_50HZ;
+    }
+    /* Without a SIM the time zone tells, except for America and Asia, where neighbours differ. */
+    property_get("persist.sys.timezone", value, "");
+    for (const char *place : { "Europe/", "Africa/", "Australia/" })
+        if (!strncmp(value, place, strlen(place)))
+            return CameraParameters::ANTIBANDING_50HZ;
+    return CameraParameters::ANTIBANDING_AUTO;
+}
+
+/**
+ * Did the app choose a place to focus on or to set the exposure by? Android asks for the whole picture if it
+ * didn't (apps with the camera2 API), but the HAL then takes a small spot in the middle. For it that has to be
+ * "no area".
+ * @param params parameters, changed in place
+ * @param key KEY_FOCUS_AREAS or KEY_METERING_AREAS
+ * @return true if there is a place
+ */
+static bool place_chosen(CameraParameters &params, const char *key)
+{
+    const char *areas = params.get(key);
+    int left, top, right, bottom, weight;
+    if (!areas || !*areas || !strcmp(areas, NO_AREAS))
+        return false;
+    if (sscanf(areas, "(%d,%d,%d,%d,%d)", &left, &top, &right, &bottom, &weight) != 5 ||
+        left > -1000 || top > -1000 || right < 1000 || bottom < 1000)
+        return true;
+    params.set(key, NO_AREAS);
+    return false;
+}
+
 char * camera_fixup_setparams(struct camera_device * device, const char * settings)
 {
     int id = CAMERA_ID(device);
@@ -588,6 +770,20 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     ALOGV("%s: original parameters:", __FUNCTION__);
     params.dump();
 #endif
+
+    /*
+     * The HAL sets the exposure by the middle of the picture, unless told otherwise. If something black is
+     * there, or a lamp, the rest comes out far too bright or too dark. Now the whole picture counts, as
+     * long as the app didn't choose a place, like the one that was tapped.
+     */
+    const bool place = place_chosen(params, CameraParameters::KEY_METERING_AREAS);
+    if (params.get(KEY_METERING_HAL))
+        params.set(KEY_METERING_HAL, place ? METERING_MIDDLE : METERING_ALL);
+    place_chosen(params, CameraParameters::KEY_FOCUS_AREAS);
+
+    const char *flicker = params.get(CameraParameters::KEY_ANTIBANDING);
+    if (flicker && !strcmp(flicker, CameraParameters::ANTIBANDING_AUTO))
+        params.set(CameraParameters::KEY_ANTIBANDING, grid_frequency());
 
     const char* recordingHint = params.get(CameraParameters::KEY_RECORDING_HINT);
     bool isVideo = recordingHint && !strcmp(recordingHint, "true");
@@ -611,25 +807,33 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         params.set(CameraParameters::KEY_SCENE_MODE, CameraParameters::SCENE_MODE_AUTO);
     if (isVideo || id >= 2)
         want = SHOT_NORMAL;
+    /* The HAL reads the list while it applies the parameters. */
+    const bool series = set_exposures(id != 0 || isVideo ? 0 : want == SHOT_NIGHT ? NIGHT_SERIES :
+                                      want == SHOT_HDR ? HDR_SERIES : gBurst ? SMART_FRAMES : 0);
+    if (id == 0)
+        gHdrSeries = want == SHOT_HDR && series;
     if (id < 2 && want != gShotMode[id]) {
-        if (gShotMode[id] == SHOT_HDR)
-            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 0, 0);
-        else if (gShotMode[id] == SHOT_NIGHT)
-            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 0, 0);
+        /* The night mode of the back camera is an HDR shot for the HAL, unless that isn't the one we know. */
+        const auto command = [&](ShotMode mode) {
+            return mode == SHOT_HDR || (mode == SHOT_NIGHT && id == 0 && gNightSeries) ? CAMERA_CMD_SET_HDR_SHOT
+                                                                                    : CAMERA_CMD_SET_LOW_LIGHT_SHOT;
+        };
+        if (gShotMode[id] != SHOT_NORMAL)
+            VENDOR_CALL(device, send_command, command(gShotMode[id]), 0, 0);
+        if (id == 0)
+            gNightSeries = want == SHOT_NIGHT && series;
         int rc = 0;
-        if (want == SHOT_HDR)
-            rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 1, 0);
-        else if (want == SHOT_NIGHT)
-            rc = VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 1, 0);
+        if (want != SHOT_NORMAL)
+            rc = VENDOR_CALL(device, send_command, command(want), 1, 0);
         ALOGI("%s: shot mode %d -> %d: %d", __FUNCTION__, gShotMode[id], want, rc);
         gShotMode[id] = want;
     }
 
-    /* The burst for steadier photos ends with the photo mode. */
+    /* The series for normal photos ends with the photo mode. It is an HDR shot for the HAL. */
     if (id == 0 && gBurst && (isVideo || want != SHOT_NORMAL)) {
         gBurst = false;
-        if (want != SHOT_NIGHT)
-            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, 0, 0);
+        if (want != SHOT_HDR && !gNightSeries)
+            VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 0, 0);
     }
     /* Not for videos and the modes above, and not if the app chooses the sensitivity itself. */
     if (id == 0) {
@@ -757,7 +961,7 @@ static hdr::ExifInfo shot_exif(camera_device_t *vendor, const std::string &setti
 static void shot_worker()
 {
     ShotMode mode;
-    int expected, quality, rotation, camera;
+    int expected, series, quality, rotation, camera;
     camera_device_t *vendor;
     std::string settings;
     {
@@ -767,6 +971,7 @@ static void shot_worker()
         settings = gShot.settings;
         camera = gShot.camera;
         expected = gShot.expected;
+        series = gShot.series;
         quality = gShot.quality;
         rotation = gShot.rotation;
     }
@@ -782,20 +987,89 @@ static void shot_worker()
         hdr::Frame bracket[HDR_FRAMES];
         while (used < HDR_FRAMES && shot_next_frame(&bracket[used]))
             used++;
+        if (series && used == HDR_FRAMES)
+            std::swap(bracket[1], bracket[2]);  /* the bright one comes before the normal one */
         auto t1 = std::chrono::steady_clock::now();
         int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
-        hdr::align(bracket, used, used == HDR_FRAMES ? HDR_REF_FRAME : 0, dx, dy);
+        hdr::FuseInfo info;
+        const bool complete = used == HDR_FRAMES;
+        if (complete)
+            hdr::align(bracket, used, HDR_REF_FRAME, dx, dy);
         auto t2 = std::chrono::steady_clock::now();
-        hdr::fuse(bracket, used, dx, dy, &result);
+        if (complete)
+            hdr::fuse(bracket, used, dx, dy, &result, &info, HDR_LIFT);
+        else if (used > 0)
+            result = std::move(bracket[std::min(used - 1, HDR_REF_FRAME)]);
         for (int i = 0; i < HDR_FRAMES; i++)
             bracket[i] = hdr::Frame();  /* free the frames before the noise reduction */
         auto t3 = std::chrono::steady_clock::now();
         hdr::denoiseLuma(&result, HDR_NR_STRENGTH);
         hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+        hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr);
         ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), capture %lld ms, align %lld ms, "
               "fuse %lld ms, denoise %lld ms", used, result.width, result.height, dx[0], dy[0],
-              used > 2 ? dx[2] : 0, used > 2 ? dy[2] : 0, ms(t0, t1), ms(t1, t2), ms(t2, t3),
+              dx[2], dy[2], ms(t0, t1), ms(t1, t2), ms(t2, t3),
               ms(t3, std::chrono::steady_clock::now()));
+        ALOGI("HDR: brightest parts at %.1f x white, %.1f %% brighter than white, made %.2f x as bright",
+              info.range, 100 * info.bright, info.gain);
+    } else if (series) {  /* a normal photo, or the back camera's night mode */
+        auto arrived = t0;  /* of the last frame */
+        const bool several = expected > BRIGHT_FRAMES;  /* the normal ones are merged */
+        hdr::NightMerger merger;
+        hdr::Frame f, dark;
+        char shifts[64] = "";
+        while (used < expected && shot_next_frame(&f)) {
+            arrived = std::chrono::steady_clock::now();
+            if (used == 0) {
+                dark = std::move(f);
+            } else if (used == 1) {
+                if (several)
+                    merger.start(std::move(f));
+                else
+                    result = std::move(f);
+            } else {
+                int dx, dy;
+                merger.add(f, &dx, &dy);
+                size_t n = strlen(shifts);
+                snprintf(shifts + n, sizeof(shifts) - n, " (%d,%d)", dx, dy);
+            }
+            f = hdr::Frame();
+            used++;
+        }
+        if (several && used > 1)
+            merger.average(&result);
+        else if (used == 1)
+            result = std::move(dark);  /* better than nothing */
+        auto t1 = std::chrono::steady_clock::now();
+        hdr::FuseInfo info;
+        const double clipped = used > 0 ? hdr::clippedShare(result) : 0;
+        if (clipped >= SMART_CLIPPED && dark.width > 0) {
+            int dx[2] = {0}, dy[2] = {0};
+            if (several) {
+                merger.shiftOf(dark, &dx[0], &dy[0]);
+            } else {
+                hdr::Aligner aligner;
+                aligner.setReference(result);
+                aligner.shiftOf(dark, &dx[0], &dy[0]);
+            }
+            hdr::Frame both[2] = { std::move(dark), std::move(result) };
+            hdr::fuse(both, 2, dx, dy, &result, &info, 0);
+        } else if (used > 1) {
+            info.gain = hdr::balance(&result);
+        }
+        dark = hdr::Frame();
+        auto t2 = std::chrono::steady_clock::now();
+        const double noise = used > 0 ? hdr::estimateNoise(result) : 0;
+        if (used > 0) {
+            hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH);
+            hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+            hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr);
+            hdr::nightToneMap(&result, mode == SHOT_NIGHT ? NIGHT_LIFT : SMART_LIFT);
+        }
+        ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms, highlights %lld ms, noise "
+              "(%.1f) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright", SHOT_NAME[mode], used, result.width, result.height,
+              shifts, ms(t0, arrived), ms(arrived, t1), ms(t1, t2), noise, ms(t2, std::chrono::steady_clock::now()),
+              100 * clipped, info.range, info.gain);
     } else {
         auto arrived = t0;  /* of the last frame */
         hdr::NightMerger merger;
@@ -815,7 +1089,7 @@ static void shot_worker()
             used++;
         }
         if (used > 0)
-            merger.finish(&result, mode == SHOT_NIGHT);
+            merger.finish(&result, true);
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms", SHOT_NAME[mode], used,
               result.width, result.height, shifts, ms(t0, arrived), ms(t0, std::chrono::steady_clock::now()));
     }
@@ -857,7 +1131,7 @@ static void shot_worker()
  * Brief: prepare a multi-frame capture before takePicture: the frames that
  *        follow are kept for merging instead of going to the app.
  * Params: device - camera (its last parameters give size, quality, rotation);
- *         mode - SHOT_HDR, SHOT_NIGHT or SHOT_STEADY; frames - how many to merge (the
+ *         mode - SHOT_HDR, SHOT_NIGHT or SHOT_SMART; frames - how many to merge (the
  *         HAL may send more).
  * Returns: nothing.
  */
@@ -880,7 +1154,11 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.settings = fixed_set_params && fixed_set_params[id] ? fixed_set_params[id] : "";
     gShot.expected = frames;
     gShot.armed = true;
-    gShot.owed = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
+    gShot.series = mode == SHOT_SMART ? SMART_FRAMES : id != 0 ? 0 : mode == SHOT_NIGHT && gNightSeries ? NIGHT_SERIES :
+                   mode == SHOT_HDR && gHdrSeries ? HDR_SERIES : 0;
+    if (mode == SHOT_NIGHT && gShot.series)
+        gShot.expected = 1 + NIGHT_SERIES - SMART_FIRST;
+    gShot.owed = gShot.series ? gShot.series : mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     gShot.received = 0;
     gShot.frames.clear();
     gShot.width = width;
@@ -919,6 +1197,11 @@ static bool shot_take_frame(const camera_memory_t *data)
     gShot.owed--;
     if (!gShot.armed || gShot.received >= gShot.expected || !data || !data->data)
         return true;
+    if (gShot.series) {
+        const int number = gShot.series - 1 - gShot.owed;
+        if (number == 1 || (number == 2 && gShot.mode != SHOT_HDR))
+            return true;  /* one of the exposures in between */
+    }
     const uint8_t *p = (const uint8_t *)data->data;
     if (gShot.received == 0 && data->size >= 4 && p[0] == 0xFF && p[1] == 0xD8 &&
             data->size < (size_t)gShot.width * gShot.height * 2) {
@@ -1182,6 +1465,31 @@ void camera_data_cb(int32_t msg_type, const camera_memory_t *data, unsigned int 
 }
 
 /**
+ * Clean a recorded frame, see gVideoNr.
+ * @param data memory with the structs of all buffers
+ * @param index buffer with the frame
+ */
+static void video_frame_clean(const camera_memory_t *data, unsigned index)
+{
+    int fd = -1;
+    size_t size = 0;
+    {
+        std::lock_guard<std::mutex> lock(gVideoLock);
+        if (!gVideoMetadata || !data || !data->data || data->size < (index + 1) * sizeof(VideoNativeHandleMetadata))
+            return;
+        const VideoNativeHandleMetadata *frame = (VideoNativeHandleMetadata *)data->data + index;
+        const native_handle_t *h = frame->pHandle;
+        /* the HAL's handle: the buffer, where the picture starts in it, its bytes */
+        if (frame->eType != android::kMetadataBufferTypeCameraSource || !h || h->numFds < 1 || h->numInts < 2 || h->data[1] != 0)
+            return;
+        fd = h->data[0];
+        size = h->data[2];
+    }
+    std::lock_guard<std::mutex> lock(gVideoNrLock);
+    gVideoNr.frame(fd, size);
+}
+
+/**
  * Prepare the struct of a recorded frame for the camera service, see gVideoHandles.
  * @param data memory with the structs of all buffers
  * @param index buffer with the frame
@@ -1221,6 +1529,7 @@ static void video_frame_back(const void *opaque)
 
 void camera_data_cb_timestamp(nsecs_t timestamp, int32_t msg_type,
         const camera_memory_t *data, unsigned index, __attribute__((unused)) void *user) {
+    video_frame_clean(data, index);
     video_frame_out(data, index);
     gUserDataCbTimestamp(timestamp, msg_type, data, index, gUserCameraDevice);
 }
@@ -1323,6 +1632,28 @@ static int send_parameters(struct camera_device *device, const char *settings, b
 }
 
 /**
+ * Whether the photo about to be taken should be made of several pictures: not if the app wants the
+ * flash, or may want it because it's dark.
+ * @param frames receives how many
+ * @return true if so
+ */
+static bool smart_wanted(int *frames)
+{
+    const int light = gLowLight;
+    if (!gSmart || !fixed_set_params || !fixed_set_params[0])
+        return false;
+    const bool dim = light == LOW_LIGHT_DARK || light == LOW_LIGHT_DIM;
+    CameraParameters params;
+    params.unflatten(android::String8(fixed_set_params[0]));
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    if (flash && strcmp(flash, CameraParameters::FLASH_MODE_OFF) &&
+            (dim || strcmp(flash, CameraParameters::FLASH_MODE_AUTO)))
+        return false;
+    *frames = dim ? DIM_FRAMES : BRIGHT_FRAMES;
+    return true;
+}
+
+/**
  * Let the HAL take several pictures for the next photo, or one again, see STEADY_PROP. It restarts
  * the preview for that.
  * @param device the back camera
@@ -1336,8 +1667,10 @@ static bool set_burst(struct camera_device *device, bool on)
     Quiet quiet;
     if (!quiet.ok())
         return gBurst;
+    if (!set_exposures(on ? SMART_FRAMES : 0))
+        return gBurst;  /* not the HAL we know */
     gBurst = on;
-    VENDOR_CALL(device, send_command, CAMERA_CMD_SET_LOW_LIGHT_SHOT, on, 0);
+    VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, on, 0);
     /* The HAL works out the number of pictures while it applies parameters. */
     if (fixed_set_params && fixed_set_params[0])
         send_parameters(device, fixed_set_params[0], false);
@@ -1355,7 +1688,8 @@ int camera_start_preview(struct camera_device * device)
     if (CAMERA_ID(device) != 0)
         return VENDOR_CALL(device, start_preview);
 
-    set_burst(device, false);
+    int frames;
+    set_burst(device, smart_wanted(&frames));  /* before the start it costs nothing */
     if (gSteady)
         send_parameters(device, fixed_set_params[0], true);
     int rv = VENDOR_CALL(device, start_preview);
@@ -1413,6 +1747,20 @@ int camera_start_recording(struct camera_device * device)
     if(!device)
         return EINVAL;
 
+    {
+        /* The noise reduction needs to know the size, and has no time for 60 pictures per second. */
+        CameraParameters params;
+        const int id = CAMERA_ID(device);
+        if (fixed_set_params && fixed_set_params[id])
+            params.unflatten(android::String8(fixed_set_params[id]));
+        int width = 0, height = 0, least = 0, most = 0;
+        params.getVideoSize(&width, &height);
+        params.getPreviewFpsRange(&least, &most);
+        std::lock_guard<std::mutex> lock(gVideoNrLock);
+        gVideoNr.stop();
+        if (least <= 30000 && property_get_bool(VIDEO_NR_PROP, true))
+            gVideoNr.start(width, height);
+    }
     return VENDOR_CALL(device, start_recording);
 }
 
@@ -1424,8 +1772,9 @@ void camera_stop_recording(struct camera_device * device)
     if(!device)
         return;
 
-
     VENDOR_CALL(device, stop_recording);
+    std::lock_guard<std::mutex> lock(gVideoNrLock);
+    gVideoNr.stop();
 }
 
 int camera_recording_enabled(struct camera_device * device)
@@ -1472,26 +1821,6 @@ int camera_cancel_auto_focus(struct camera_device * device)
     return VENDOR_CALL(device, cancel_auto_focus);
 }
 
-/**
- * Whether the photo about to be taken should be made of several pictures: it's dark, and the app
- * doesn't want the flash.
- * @param frames receives how many
- * @return true if so
- */
-static bool steady_wanted(int *frames)
-{
-    const int light = gLowLight;
-    if (!gSmart || (light != LOW_LIGHT_DARK && light != LOW_LIGHT_DIM) || !fixed_set_params || !fixed_set_params[0])
-        return false;
-    CameraParameters params;
-    params.unflatten(android::String8(fixed_set_params[0]));
-    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
-    if (flash && strcmp(flash, CameraParameters::FLASH_MODE_OFF))
-        return false;
-    *frames = light == LOW_LIGHT_DARK ? NIGHT_FRAMES : DIM_FRAMES;
-    return true;
-}
-
 int camera_take_picture(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -1504,12 +1833,9 @@ int camera_take_picture(struct camera_device * device)
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     if (id == 0 && mode == SHOT_NORMAL) {
-        /*
-         * The preview goes on after a photo, and the HAL stays set up for bursts. Changing that takes a
-         * third of a second, so it's only done when the light has changed.
-         */
-        if (set_burst(device, steady_wanted(&frames)))
-            mode = SHOT_STEADY;
+        /* The HAL is set up for a series since the preview started; changing that takes a third of a second. */
+        if (set_burst(device, smart_wanted(&frames)))
+            mode = SHOT_SMART;
     }
     if (mode != SHOT_NORMAL)
         shot_arm(device, mode, frames);
@@ -1518,7 +1844,7 @@ int camera_take_picture(struct camera_device * device)
     int ret = VENDOR_CALL(device, take_picture);
     if (mode != SHOT_NORMAL && ret)
         shot_disarm();
-    if (mode == SHOT_STEADY && ret)
+    if (mode == SHOT_SMART && ret)
         set_burst(device, false);
     if (mode == SHOT_NORMAL && ret) {
         std::lock_guard<std::mutex> lock(gPhotoNr.lock);
