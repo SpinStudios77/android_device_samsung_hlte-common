@@ -67,7 +67,7 @@ static const char KEY_ZSL[] = "zsl";
 static const char KEY_METERING_HAL[] = "metering";
 static const char METERING_ALL[] = "matrix";
 static const char METERING_MIDDLE[] = "center";
-/* The place to expose for, for ExposureHelper.cpp: "x y", both from -1000 to 1000, or empty. */
+/* For ExposureHelper.cpp: "1" for photos or "0" for videos, then the place to expose for, if any: "1 x y", -1000 to 1000. */
 static const char METER_PLACE_PROP[] = "camera.meter.place";
 static const char NO_AREAS[] = "(0,0,0,0,0)";
 static const char ZSL_OFF[] = "off";
@@ -233,7 +233,7 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define DEAD_PIXELS_PROP "persist.camera.dead_pixels"
 #define SENSOR_WIDTH 4128
 #define SENSOR_HEIGHT 3096
-#define FOCUS_WAIT_MS 1300
+#define FOCUS_WAIT_MS 900
 
 struct PhotoNr {
     std::mutex lock;
@@ -792,14 +792,16 @@ static bool place_chosen(CameraParameters &params, const char *key)
 /**
  * Tell ExposureHelper.cpp which place of the back camera's picture should be exposed well.
  * @param area the app's metering area, or nullptr for the whole picture
+ * @param photo whether the app is about to take photos, not videos
  */
-static void expose_for(const char *area)
+static void expose_for(const char *area, bool photo)
 {
     static std::string last = "?";
     int left, top, right, bottom;
-    char place[32] = "";
+    char place[32];
+    snprintf(place, sizeof(place), "%d", photo);
     if (area && sscanf(area, "(%d,%d,%d,%d", &left, &top, &right, &bottom) == 4)
-        snprintf(place, sizeof(place), "%d %d", (left + right) / 2, (top + bottom) / 2);
+        snprintf(place, sizeof(place), "%d %d %d", photo, (left + right) / 2, (top + bottom) / 2);
     if (last == place)
         return;
     last = place;
@@ -857,8 +859,6 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     const bool place = place_chosen(params, CameraParameters::KEY_METERING_AREAS);
     if (params.get(KEY_METERING_HAL))
         params.set(KEY_METERING_HAL, place && id != 0 ? METERING_MIDDLE : METERING_ALL);
-    if (id == 0)
-        expose_for(place ? params.get(CameraParameters::KEY_METERING_AREAS) : nullptr);
     place_chosen(params, CameraParameters::KEY_FOCUS_AREAS);
 
     const char *flicker = params.get(CameraParameters::KEY_ANTIBANDING);
@@ -867,6 +867,8 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
 
     const char* recordingHint = params.get(CameraParameters::KEY_RECORDING_HINT);
     bool isVideo = recordingHint && !strcmp(recordingHint, "true");
+    if (id == 0)
+        expose_for(place ? params.get(CameraParameters::KEY_METERING_AREAS) : nullptr, !isVideo);
 
     if (id == 0)
         gAppParams = settings;
@@ -1817,6 +1819,25 @@ static bool set_burst(struct camera_device *device, bool on)
     return on;
 }
 
+/**
+ * If the app has switched the flash on or off, change between a series and one picture for the next photo at once. Else
+ * that would hold up the first tap or photo after it.
+ * @param device the back camera
+ */
+static void follow_flash(struct camera_device *device)
+{
+    static std::string last;
+    CameraParameters params;
+    params.unflatten(android::String8(fixed_set_params[0]));
+    const char *flash = params.get(CameraParameters::KEY_FLASH_MODE);
+    if (!flash || last == flash)
+        return;
+    last = flash;
+    int frames;
+    if (gSmart && !gFocusing && VENDOR_CALL(device, preview_enabled) && !VENDOR_CALL(device, recording_enabled))
+        set_burst(device, smart_wanted(&frames));
+}
+
 int camera_start_preview(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -2001,7 +2022,9 @@ int camera_take_picture(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
-    let_focus_settle(device);
+    /* If the app has the focus held, the search has ended, and there was a wait before that. */
+    if (!gFocusing)
+        let_focus_settle(device);
     int id = CAMERA_ID(device);
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
@@ -2078,6 +2101,8 @@ int camera_set_parameters(struct camera_device * device, const char *params)
         int ret = send_parameters(device, tmp, false);
         if (CAMERA_ID(device) == 0 && gSmart != gDetecting && VENDOR_CALL(device, preview_enabled))
             detect_low_light(device, gSmart);
+        if (CAMERA_ID(device) == 0)
+            follow_flash(device);
         return ret;
     }
 

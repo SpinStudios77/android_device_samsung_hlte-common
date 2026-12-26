@@ -11,6 +11,9 @@
  * the camera program, which has no use for it. So the wrapper (CameraWrapper.cpp) writes the place into a property. Here the
  * brightness values of the whole picture are made darker or brighter by how the place differs from the rest, before the
  * library looks at them: it then exposes for the place, with everything else (its speed, its limits) as ever.
+ *
+ * It also keeps photos in the dark usable. The library goes up to ISO 5000, where the camera chip's own noise reduction gives
+ * up and nothing but colored dots is left. Now exposures get longer first (1/17 s), and then the picture stays a little darker.
  */
 #define LOG_TAG "ExposureHelper"
 
@@ -34,7 +37,7 @@
 
 /* Everything the camera program looks up and that goes straight to Samsung's library. */
 #define FORWARDED(F) \
-    F(TsAE_AntiShake_set) F(TsAE_ConvergenceSpeed_set) F(TsAE_ExpDiagram_set) F(TsAE_ExposureMode_set) F(TsAE_ExposureValue_set) \
+    F(TsAE_ConvergenceSpeed_set) F(TsAE_ExpDiagram_set) F(TsAE_ExposureMode_set) F(TsAE_ExposureValue_set) \
     F(TsAE_FaceDetectionMode_set) F(TsAE_FlashMode_set) F(TsAE_FlickerCompensationMode_set) F(TsAE_ISOSpeedValue_set) \
     F(TsAE_ManualSv_set) F(TsAE_ManualTv_set) F(TsAE_MeteringMode_set) F(TsAE_start) F(TsAE_stop) F(TsAeFlashState_Change) \
     F(TsAeFlash_GetState) F(TsAeFlash_SetState) F(TsAeFrameBuffer_Reset) F(TsAeLibGetVersion) F(TsAeResouce_GetCurrentSceneNumber) \
@@ -42,12 +45,13 @@
     F(TsAeResource_GetSceneQty) F(TsAeResource_GetValue) F(TsAeResource_Init) F(TsAeResource_SetConfigData) F(TsAeState_Init) \
     F(TsAe_Adb_Print) F(TsAe_Get_DebugInfo) F(TsAe_HDR_Params)
 
-/* Their places in the table of addresses; the last one is the function that is changed here. */
+/* Their places in the table of addresses; the last two are the functions that are changed here. */
 enum {
 #define PLACE(name) AT_##name,
     FORWARDED(PLACE)
 #undef PLACE
     AT_TsAeState_Main,
+    AT_TsAE_AntiShake_set,
     COUNT
 };
 
@@ -78,9 +82,13 @@ const char *const NAMES[COUNT] = {
     FORWARDED(NAME)
 #undef NAME
     "TsAeState_Main",
+    "TsAE_AntiShake_set",
 };
 
-/* "x y", the middle of the place in the picture, both from -1000 to 1000, or empty. Set by CameraWrapper.cpp. */
+/*
+ * Set by CameraWrapper.cpp: "1" if the app is about to take photos, not videos, which may be darker and need no limit, else
+ * "0". Then, if the app chose a place, its middle in the picture, "x y", both from -1000 to 1000.
+ */
 const char PLACE_PROP[] = "camera.meter.place";
 
 /*
@@ -94,15 +102,21 @@ const int COLUMNS = 32, ROWS = 16, GRIDS_AT = 4, GRIDS = 4;
  */
 const float PLACE_SHARE = 0.7f, MOST_DARKER = 1.7f, MOST_BRIGHTER = 1.5f;
 /*
- * Brighter means more gain in the dark, and near the sensor's limit photos are only noise. So the gain, in 1/256 powers of
- * two as the library counts it, may only grow up to GAIN_MOST for that, about ISO 2000; LEAST_BRIGHTER is always possible.
- * Where lamps or screens are already white, the gain grows up to GAIN_GROWS times as much as the picture gets brighter. If it
- * is over the limit all the same, that is taken back while it happens, GIVE_BACK of it with each picture.
+ * Limits for the gain, in 1/256 powers of two as the library counts it: about ISO 2400 for the whole picture and 3300 for a dark
+ * place. What is over the limit is taken back, FASTER of it with each picture, and what is below it is given back SLOWER, so
+ * that the brightness doesn't swing. The whole picture gets at most DARKEST darker.
  */
-const int GAIN_MOST = 2304;
-const float LEAST_BRIGHTER = 0.3f, GIVE_BACK = 0.1f, GAIN_GROWS = 2.0f;
-/* Place of the gain in what TsAeResource_GetValue() returns, in bytes. */
-const int GAIN_AT = 0x1e;
+const int GAIN_MOST = 2368, GAIN_PLACE = 2480;
+const float FASTER = 0.06f, SLOWER = 0.015f, DARKEST = 1.0f, LEAST_BRIGHTER = 0.3f;
+/* Where lamps or screens are already white, the gain grows up to that many times as much as the picture gets brighter. */
+const float GAIN_GROWS = 2.0f;
+/*
+ * "Anti-shake" keeps the library at 1/30 s, SHORT in 1/256 powers of two, and doubles the gain instead. From this gain on
+ * longer exposures are better. Below the second value it is switched on again, both for some pictures in a row.
+ */
+const int SHORT = 1256, LONGER_FROM = 2240, LONGER_UNTIL = 2016, SURE = 5;
+/* Places of the exposure time and the gain in what TsAeResource_GetValue() returns, in bytes. */
+const int TIME_AT = 0x1c, GAIN_AT = 0x1e;
 
 /* The brightness values of the last picture as the camera program measured them. */
 uint16_t seen[COLUMNS * ROWS];
@@ -112,10 +126,14 @@ bool any = false;
 struct Place {
     bool chosen = false;
     int column = 0, row = 0;
-    float brighter = 0;      /* limit for this place, in powers of two */
     const prop_info *info = nullptr;
     uint32_t serial = ~0u;   /* of the property when it was read */
 } place;
+bool photo = false;          /* the app takes photos */
+float brighter = MOST_BRIGHTER;     /* how much brighter the picture may get now, less than 0: it has to get darker */
+int steady = 0;              /* what was asked for with TsAE_AntiShake_set() */
+bool longer = false;         /* longer exposures all the same */
+int sure = 0;                /* pictures in a row that speak for changing that */
 
 /*
  * Brief: stands in for a function that Samsung's library doesn't have.
@@ -143,13 +161,47 @@ __attribute__((constructor)) void load() {
 }
 
 /*
- * Brief: the gain of the current picture.
- * Params: none.
+ * Brief: one of the values the library has decided on for the next pictures.
+ * Params: at - TIME_AT (larger is shorter) or GAIN_AT.
  * Returns: in 1/256 powers of two, 0 if it isn't known.
  */
-int gain() {
+int decided(int at) {
     const int value = ((Function)gExposureCalls[AT_TsAeResource_GetValue])(0, 0, 0, 0);
-    return value ? *(const int16_t *)(value + GAIN_AT) : 0;
+    return value ? *(const int16_t *)(value + at) : 0;
+}
+
+/*
+ * Brief: tell the library whether to keep exposures short.
+ * Params: none.
+ * Returns: nothing.
+ */
+void setSteady() {
+    ((Function)gExposureCalls[AT_TsAE_AntiShake_set])(longer ? 0 : steady, 0, 0, 0);
+}
+
+/*
+ * Brief: choose between short and longer exposures, and work out how bright the picture may get.
+ * Params: none.
+ * Returns: nothing.
+ */
+void watchGain() {
+    const int time = decided(TIME_AT), gain = decided(GAIN_AT);
+    if (!gain)
+        return;
+    const int whenShort = gain + std::max(0, SHORT - time);
+    const bool change = steady && (longer ? whenShort < LONGER_UNTIL : whenShort > LONGER_FROM);
+    sure = change ? sure + 1 : 0;
+    if (sure >= SURE) {
+        longer = !longer;
+        sure = 0;
+        setSteady();
+    }
+    if (!photo && !place.chosen) {
+        brighter = MOST_BRIGHTER;
+        return;
+    }
+    const float over = (gain - (place.chosen ? GAIN_PLACE : GAIN_MOST)) / 256.0f;
+    brighter = std::clamp(brighter - (over > 0 ? FASTER : SLOWER) * over, photo ? -DARKEST : 0.0f, MOST_BRIGHTER);
 }
 
 /*
@@ -167,16 +219,18 @@ void lookForPlace() {
     const bool before = place.chosen;
     place.chosen = false;
     __system_property_read_callback(place.info, [](void *, const char *, const char *text, uint32_t) {
-        int x, y;
-        if (sscanf(text, "%d %d", &x, &y) != 2)
+        int kind = 0, x, y;
+        const int count = sscanf(text, "%d %d %d", &kind, &x, &y);
+        photo = count >= 1 && kind == 1;
+        if (count != 3)
             return;
         place.column = std::clamp((x + 1000) * COLUMNS / 2000, 0, COLUMNS - 1);
         place.row = std::clamp((y + 1000) * ROWS / 2000, 0, ROWS - 1);
         place.chosen = true;
     }, nullptr);
-    /* The limit belongs to the light without a place, so a second tap keeps it. */
+    /* At once only as bright as the gain will probably allow, but a tap on something dark should always do something. */
     if (place.chosen && !before)
-        place.brighter = std::clamp((GAIN_MOST - gain()) / 256.0f / GAIN_GROWS, LEAST_BRIGHTER, MOST_BRIGHTER);
+        brighter = std::clamp((GAIN_PLACE - decided(GAIN_AT)) / 256.0f / GAIN_GROWS, LEAST_BRIGHTER, MOST_BRIGHTER);
 }
 
 /*
@@ -198,11 +252,12 @@ void lookAtPlace(uint16_t *const *grids) {
         }
     }
     const float whole = std::max(1.0f, all / (float)(COLUMNS * ROWS)), own = std::max(1.0f, there / (float)weights);
-    const float over = (gain() - GAIN_MOST) / 256.0f;
-    if (over > 0)
-        place.brighter = std::max(LEAST_BRIGHTER, place.brighter - GIVE_BACK * over);
-    const float change = std::clamp(PLACE_SHARE * log2f(own / whole), -place.brighter, MOST_DARKER);
-    const float factor = exp2f(change);
+    /* Positive: brighter. */
+    const float wish = place.chosen ? std::clamp(PLACE_SHARE * log2f(whole / own), -MOST_DARKER, MOST_BRIGHTER) : 0.0f;
+    const float change = std::min(wish, brighter);
+    const float factor = exp2f(-change);
+    if (change == 0)
+        return;
     for (int g = 0; g < GRIDS; g++)
         for (int i = 0; i < COLUMNS * ROWS; i++)
             grids[g][i] = (uint16_t)std::clamp(grids[g][i] * factor, 1.0f, 65535.0f);
@@ -268,8 +323,21 @@ extern "C" __attribute__((visibility("default"))) int TsAeState_Main(int a, int 
     if (entry && entry[GRIDS_AT] && entry[GRIDS_AT + 1] && entry[GRIDS_AT + 2] && entry[GRIDS_AT + 3]) {
         memcpy(seen, (const void *)entry[GRIDS_AT], sizeof(seen));
         any = true;
-        if (place.chosen)
-            lookAtPlace((uint16_t *const *)&entry[GRIDS_AT]);
+        watchGain();
+        lookAtPlace((uint16_t *const *)&entry[GRIDS_AT]);
     }
     return ((Function)gExposureCalls[AT_TsAeState_Main])(a, b, c, d);
+}
+
+/*
+ * Brief: the camera program passes on the app's "anti-shake" setting.
+ * Params: on - 1 to keep exposures short; b/c/d - whatever else the camera program passes.
+ * Returns: 0.
+ */
+extern "C" __attribute__((visibility("default"))) int TsAE_AntiShake_set(int on, int, int, int) {
+    steady = on;
+    if (!on)
+        longer = false;
+    setSteady();
+    return 0;
 }
