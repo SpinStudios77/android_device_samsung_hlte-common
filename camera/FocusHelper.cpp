@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #include <sys/system_properties.h>
@@ -50,6 +51,10 @@ const int USUAL_FAR = 163, USUAL_NEAR = 406;
  * photo: the camera program stops the lens where it is as soon as an app asks to hold the focus.
  */
 const char BUSY_PROP[] = "camera.focus.busy";
+/* While the wrapper takes a photo, the time in ms (CLOCK_MONOTONIC) until which the lens must not move, else "0". */
+const char HOLD_PROP[] = "camera.focus.hold";
+/* The place the app chose, also from the wrapper. */
+const char PLACE_PROP[] = "camera.meter.place";
 
 /* All functions of the library take four words at most. */
 typedef int (*Function)(int, int, int, int);
@@ -79,7 +84,9 @@ struct State {
     int busy = -1;                  /* what BUSY_PROP says */
     ExposureView view = nullptr;
     bool looked = false;            /* for the exposure helper */
+    char place[PROP_VALUE_MAX] = "";    /* what PLACE_PROP said at the last search */
 } s;
+
 /*
  * Brief: load Samsung's library, once.
  * Params: none.
@@ -180,7 +187,10 @@ int AF_Lib_Algorithm(int a, int b, int c, int d) {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = t.tv_sec + t.tv_nsec / 1e9;
-    const int to = s.search.picture((const uint32_t *)(s.table[STATISTICS] + GRID_OFFSET), (float)(now - s.last), view());
+    char until[PROP_VALUE_MAX] = "";
+    const bool hold = __system_property_get(HOLD_PROP, until) > 0 && 1000 * now < atof(until);
+    const int to = hold ? s.search.hold() :
+                          s.search.picture((const uint32_t *)(s.table[STATISTICS] + GRID_OFFSET), (float)(now - s.last), view());
     s.last = now;
     if (to != FocusSearch::KEEP)
         move(to);
@@ -216,6 +226,14 @@ int AF_Lib_Algorithm_Init(int a, int b, int c, int d) {
     const bool known = lens >= far / 2 && lens < 512, once = mode < FOLLOW_PHOTO;
     if (known && mode == before && !once && lens == s.search.lens() && s.search.phase() != FocusSearch::WAIT)
         return r;       /* still at it */
+    char place[PROP_VALUE_MAX] = "";
+    __system_property_get(PLACE_PROP, place);
+    const bool same = !strcmp(place, s.place);
+    strcpy(s.place, place);
+    if (known && mode == before && once && same && lens == s.search.lens() && s.search.again()) {
+        value(STATUS) = s.search.status();
+        return r;       /* the shutter was pressed after a tap */
+    }
     s.search.start(far, near, known ? lens : far, !known, once);
     value(STATUS) = s.search.status();
     return r;

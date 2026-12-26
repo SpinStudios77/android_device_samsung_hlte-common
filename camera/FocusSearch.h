@@ -68,6 +68,43 @@ public:
     }
 
     /*
+     * Brief: the app asks once more for the focus on the same place, as camera apps do when the shutter is pressed. The lens
+     *        is right already: it stays, or looks a little to both sides if that was a while ago or found nothing.
+     * Params: none.
+     * Returns: false if it looks different there now, so that start() is needed.
+     */
+    bool again() {
+        if (mPhase != WATCH && mPhase != SETTLE)
+            return true;    /* still searching */
+        if (mPhase == WATCH && (mSmooth < 0.6f * mReference || mSmooth > 1.7f * mReference))
+            return false;
+        const bool quick = mFound && (mPhase == SETTLE || mInPhase * mInterval < FRESH);
+        wait(true);
+        mQuick = quick;
+        return true;
+    }
+
+    /*
+     * Brief: a photo is being taken: end a search at the best place so far and don't move from there. To be called instead of
+     *        picture().
+     * Params: none.
+     * Returns: where the lens should go, or KEEP.
+     */
+    int hold() {
+        if (mPhase == WATCH || mPhase == SETTLE)
+            return KEEP;
+        const int before = mLens;
+        float best = 0, least = 0;
+        const float p = mCount >= 3 ? peak(&best, &least) : 0;
+        if (mCount >= 3 && best > 1.2f * least)
+            settle(p);
+        else
+            settle((float)(mPhase == SWEEP ? mBefore : mPhase == PROBE ? mBase : mLens), mFound);
+        mDisturbed = false;
+        return mLens == before ? KEEP : mLens;
+    }
+
+    /*
      * Brief: take in one picture.
      * Params: grid - its COLUMNS x ROWS sharpness values; seconds - time since the last picture; view - see there.
      * Returns: where the lens should go, or KEEP.
@@ -98,6 +135,10 @@ public:
             at = (at + mHistory[(mPictures + HISTORY - DELAY + 1) % HISTORY] + 1) / 2;
         mPictures++;
         mInPhase++;
+        if (mPhase == WAIT)
+            mSearchLight = view.light;
+        else if (mPhase != WATCH && mPhase != SETTLE && !mOnce && view.light > 0 && mSearchLight > 0)
+            mDisturbed = mDisturbed || view.light > MOVED * mSearchLight || view.light * MOVED < mSearchLight;
         switch (mPhase) {
         case WAIT: onWait(f); break;
         case SWEEP: onSweep(f, at); break;
@@ -161,6 +202,10 @@ private:
     /* The same for bigger changes, if the search ended within SAME_PLACE of where it began. */
     static constexpr float FIRST_CHANGE = 0.3f, LAST_CHANGE = 5;
     static const int SAME_PLACE = 8;
+    /* If the light changes by that factor during a search, the picture was moved, and the values don't belong together. */
+    static constexpr float MOVED = 1.3f;
+    /* A tapped place that is black gets that many seconds to become brighter; a focus is good for FRESH seconds. */
+    static constexpr float BRIGHTEN = 0.6f, FRESH = 3;
     /*
      * After a tap the values cover only the place, PLACE_AREA of the picture. If it has at least HALF_AS_SHARP of the
      * sharpness that this part of the whole picture had on average, the lens is right for it already.
@@ -237,6 +282,7 @@ private:
         mFromLens = mLens;
         mRound = 0;
         mSwept = false;
+        mQuick = false;
     }
 
     /* Brief: forget the samples of the last search. Params: none. Returns: nothing. */
@@ -382,6 +428,11 @@ private:
     void onWait(float f) {
         /* The brightness settles over many pictures: compare the last three (this one isn't in mPast yet) with the
          * three before. A sweep only looks for the rough place, it can start earlier. */
+        if (mQuick) {
+            if (mInPhase >= 2)      /* the camera program has to see that there was a search */
+                settle((float)mLens);
+            return;
+        }
         const float now = mSlow ? f + past(0) : f + past(0) + past(1);
         const float then = mSlow ? past(1) + past(2) : past(2) + past(3) + past(4);
         const bool calm = mInPhase > (mSlow ? CALM - 2 : CALM) && fabsf(now / then - 1) < (mNeedSweep ? 0.12f : 0.035f + mNoise) &&
@@ -391,10 +442,12 @@ private:
             return;
         const bool dark = mView.light > 0 && mView.light < DARK;
         if (mRaw < NOTHING && (dark || mView.texture < 3 * PLAIN_TEXTURE)) {
+            if (mOnce && !mSmall && mInPhase * mInterval < BRIGHTEN)
+                return;
             settle(mNeedSweep ? mFar + 12 : mLens, false);
             return;
         }
-        if (mNeedSweep || close() || mRaw < NOTHING)    /* it can be seen, but it's blurry */
+        if (mNeedSweep || close() || (mRaw < NOTHING && !(mOnce && mSmall)))    /* it can be seen, but it's blurry */
             sweep();
         else
             probe((float)mLens, (f + mLast) / 2);
@@ -505,7 +558,8 @@ private:
             settle((float)mBase);
             return;
         }
-        if (!mSwept && alike && (plain || mSmall)) {
+        const bool black = mOnce && mView.light > 0 && mView.light < DARK;
+        if (!mSwept && alike && (plain || mSmall || black)) {
             settle((float)mBase, false);    /* something plain: searching would only make the picture jump */
             return;
         }
@@ -560,6 +614,14 @@ private:
         mSum += f;
         if (++mSeen < 3)
             return;
+        if (mDisturbed && mAgain < 2) {
+            mDisturbed = false;
+            mAgain++;
+            wait();
+            return;
+        }
+        mDisturbed = false;
+        mAgain = 0;
         mReference = mSum / mSeen;
         mSmooth = mReference;
         mMiddleReference = mMiddle;
@@ -630,8 +692,12 @@ private:
     float mNoise = 0.01f, mShapeNoise = 0.05f;  /* how much sharpness and its distribution jitter from picture to picture */
     float mSmooth = 0;                      /* watching: the sharpness without the jitter */
     float mPatience = FIRST_LOOK;           /* seconds until a small change may start a search */
+    float mSearchLight = 0;                 /* the light when the search began */
+    bool mDisturbed = false;                /* it has changed a lot since */
+    int mAgain = 0;                         /* searches in a row that had to be done again because of that */
     float mWhole = 1e30f;                   /* sharpness of the whole picture when it was last in focus, huge if it wasn't */
     bool mSmall = false;                    /* the search is for a small change */
+    bool mQuick = false;                    /* it only has to look like one, see again() */
     float mCaution = FIRST_CHANGE;          /* seconds until a bigger change may start one */
     int mFromLens = 0;                      /* where the lens was before it */
     int mFrom = 0;                          /* where a sweep began, and whether it is at its second part */

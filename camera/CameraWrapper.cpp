@@ -234,6 +234,9 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define SENSOR_WIDTH 4128
 #define SENSOR_HEIGHT 3096
 #define FOCUS_WAIT_MS 900
+/* While a photo is taken: the time in ms (CLOCK_MONOTONIC) until which the lens must not move, else "0". At most HOLD_MS. */
+#define FOCUS_HOLD_PROP "camera.focus.hold"
+#define HOLD_MS 2500
 
 struct PhotoNr {
     std::mutex lock;
@@ -947,6 +950,21 @@ static void shot_join_worker()
 {
     if (gShot.worker.joinable() && gShot.worker.get_id() != std::this_thread::get_id())
         gShot.worker.join();
+}
+
+/*
+ * Brief: tell the autofocus (FocusHelper.cpp) whether a photo is being taken. A lens that moves then makes it blurry, and the
+ *        different exposures of a series would confuse the search.
+ * Params: hold - true to keep the lens where it is.
+ * Returns: nothing.
+ */
+static void hold_focus(bool hold)
+{
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    char until[PROPERTY_VALUE_MAX];
+    snprintf(until, sizeof(until), "%lld", hold ? t.tv_sec * 1000LL + t.tv_nsec / 1000000 + HOLD_MS : 0LL);
+    property_set(FOCUS_HOLD_PROP, until);
 }
 
 /*
@@ -2042,7 +2060,11 @@ int camera_take_picture(struct camera_device * device)
         shot_arm(device, mode, frames);
     else
         photo_nr_arm(id);
+    if (id == 0)
+        hold_focus(true);
     int ret = VENDOR_CALL(device, take_picture);
+    if (id == 0 && ret)
+        hold_focus(false);
     if (mode != SHOT_NORMAL && ret)
         shot_disarm();
     if (mode == SHOT_SMART && ret)
