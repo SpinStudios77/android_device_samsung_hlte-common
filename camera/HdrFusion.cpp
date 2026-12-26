@@ -63,10 +63,20 @@ const int GHOST_SLOPE = 24;
 const double MOVED_NOISE = 4.0;
 const double MOVED_BASE = 1.5;
 const double MOVED_MOST = 11.0;
+/* A pixel of one frame that is so many levels off the mean of all is left out (see dropStray). */
+const int STRAY = 8;
+/*
+ * Merging a burst: tiles of so many pixels are aligned one by one, up to TILE_REACH + 1 pixels beyond the shift of the
+ * whole frame, if that makes them fit clearly better.
+ */
+const int TILE = 64, TILE_REACH = 4;
+const double TILE_BETTER = 0.93;
 /* Exposures (see fuse): how much the light of an area may differ from the reference's, as a share of it. */
 const double MOVED_LIGHT = 0.3;
 /* The same where the reference is clipped: this share of its light has to be there, else something was in the way. */
 const double GAP_LIGHT = 0.6;
+/* The bright frame is left out if its edges are weaker than this share of the reference's. */
+const double BLURRED = 0.8;
 /* How much more things stand out from their surroundings, as a share of the difference (see brightenRow). */
 const double NIGHT_CLARITY = 0.25;
 /* Chroma smoothing of night shots: radius (chroma pixels) and luma range sigma. */
@@ -89,6 +99,17 @@ const double NIGHT_LIFT = 1.6;
  * cast is measured on.
  */
 const double NIGHT_WB = 0.25;
+/*
+ * Colours as angle and distance from grey in the (U, V) plane, in degrees and levels. Skin lies around SKIN_HUE;
+ * towards violet and pink it is looked for down to SKIN_FROM, towards yellow and green up to SKIN_TO. Its colour is
+ * at most SKIN_STRONG times as strong as its brightness; red clothes or wood are stronger.
+ */
+const double SKIN_HUE = 124, SKIN_FROM = 64, SKIN_TO = 152;
+const double SKIN_STRONG = 0.27;
+/* How far it is moved to that hue: pink and violet skin more, yellowish skin less. */
+const double SKIN_FROM_PINK = 0.65, SKIN_FROM_YELLOW = 0.3;
+/* Skin that has nearly lost its colour gets some back, a share of what is missing to this strength. */
+const double SKIN_PALE = 0.4, SKIN_COLOUR = 20;
 const double WB_MAX_SHIFT = 12.0;
 const int WB_LUMA_MIN = 24;
 const int WB_LUMA_MAX = 235;
@@ -100,6 +121,13 @@ const int LUMA_NR_RADIUS = 3;
  */
 const double GRAIN_RANGE = 4.0;
 const double GRAIN_SHARE = 0.75;
+/* The darkest areas are smoothed as if their noise was that share stronger. */
+const double NR_DARK = 0.6;
+/*
+ * Detail at half resolution, in 1/4 levels: differences to the surroundings grow by CRISP / 256, those under CRISP_LEAST
+ * not at all, and by what CRISP_MOST would at most.
+ */
+const int CRISP = 110, CRISP_LEAST = 5, CRISP_MOST = 56;
 /* Dark dots: the ring around one may differ by DOT_EVEN times the noise, see dotsRow(). */
 const double DOT_EVEN = 4.5;
 /*
@@ -558,12 +586,118 @@ void NightMerger::start(Frame &&ref) {
     mSumU.resize(mRef.u.size());
     mSumV.resize(mRef.v.size());
     mCount.resize((size_t)cw * ch);
+    mLeast.resize(mRef.y.size());
+    mMost.resize(mRef.y.size());
     parallelFor(ch, [&](int c0, int c1) {
+        for (uint8_t *end : { &mLeast[(size_t)(2 * c0) * w], &mMost[(size_t)(2 * c0) * w] })
+            memcpy(end, &mRef.y[(size_t)(2 * c0) * w], (size_t)(2 * (c1 - c0)) * w);
         widen(mRef.y, &mSumY, (size_t)(2 * c0) * w, (size_t)(2 * c1) * w);
         widen(mRef.u, &mSumU, (size_t)c0 * cw, (size_t)c1 * cw);
         widen(mRef.v, &mSumV, (size_t)c0 * cw, (size_t)c1 * cw);
         memset(&mCount[(size_t)c0 * cw], 1, (size_t)(c1 - c0) * cw);
     });
+}
+
+namespace {
+
+/*
+ * Brief: find out how much further a tile has moved than its whole frame.
+ * Params: ref - the reference; f - the frame, of the same size; x/y - the tile's place; sx/sy - the frame's shift,
+ *         becomes the tile's.
+ * Returns: nothing.
+ */
+void tileShift(const Frame &ref, const Frame &f, int x, int y, int *sx, int *sy) {
+    const int w = ref.width, h = ref.height;
+    x = std::min(x, w - TILE);
+    y = std::min(y, h - TILE);
+    if (x < 0 || y < 0)
+        return;
+    const uint8_t *a = &ref.y[(size_t)y * w + x];
+    auto difference = [&](int u, int v) {
+        u += x;
+        v += y;
+        return u < 0 || v < 0 || u > w - TILE || v > h - TILE ? UINT32_MAX : tileDifference(a, &f.y[(size_t)v * w + u], w);
+    };
+    const uint32_t before = difference(*sx, *sy);
+    if (before == UINT32_MAX)
+        return;
+    /* first in steps of two pixels, then the pixels around the best */
+    int bx = 0, by = 0;
+    uint32_t best = before;
+    for (int step = 2; step > 0; step--) {
+        const int cx = bx, cy = by, reach = step == 2 ? TILE_REACH : 1;
+        for (int v = cy - reach; v <= cy + reach; v += step)
+            for (int u = cx - reach; u <= cx + reach; u += step) {
+                const uint32_t d = u == 0 && v == 0 ? before : difference(*sx + u, *sy + v);
+                if (d < best) {
+                    best = d;
+                    bx = u;
+                    by = v;
+                }
+            }
+    }
+    /* Even areas and noise fit everywhere a little. */
+    if (best < before * TILE_BETTER - TILE * TILE / 2 * 0.1) {
+        *sx += bx;
+        *sy += by;
+    }
+}
+
+}  // namespace
+
+void NightMerger::addTile(const Frame &f, const Buffer<uint8_t> &still, int sx, int sy, int c0, int c1, int from, int to,
+                          uint8_t *rest) {
+    const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
+    const int csx = sx / 2, csy = sy / 2, lw = (w + LOW - 1) / LOW;
+    /* The blocks whose pixels all lie inside the moved frame go through the fast loop. */
+    int first = from;
+    while (first < to && (2 * first + sx < 0 || first + csx < 0))
+        first++;
+    int last = to;
+    while (last > first && (2 * last - 1 + sx > w - 1 || last - 1 + csx > cw - 1))
+        last--;
+    for (int cy = c0; cy < c1; cy++) {
+        if (cy == c0 || cy % (LOW / 2) == 0)
+            for (int x = from; x < to; x++)
+                rest[x] = still[(size_t)(cy / (LOW / 2)) * lw + x / (LOW / 2)] ? 255 : 0;
+        const size_t row = (size_t)(2 * cy) * w;
+        const uint8_t *r0 = &mRef.y[row], *r1 = r0 + w;
+        const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + sy, 0, h - 1) * w];
+        const uint8_t *f1 = &f.y[(size_t)clampi(2 * cy + 1 + sy, 0, h - 1) * w];
+        const uint8_t *fu = &f.u[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
+        const uint8_t *fv = &f.v[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
+        uint16_t *s0 = &mSumY[row], *s1 = s0 + w;
+        uint16_t *su = &mSumU[(size_t)cy * cw], *sv = &mSumV[(size_t)cy * cw];
+        uint8_t *count = &mCount[(size_t)cy * cw];
+        const int done = first + addBlocks(r0 + 2 * first, r1 + 2 * first, f0 + 2 * first + sx, f1 + 2 * first + sx,
+                                           fu + first + csx, fv + first + csx, last - first, GHOST_BASE, rest + first,
+                                           s0 + 2 * first, s1 + 2 * first, su + first, sv + first, count + first);
+        keepEnds(f0 + 2 * first + sx, rest + first, done - first, &mLeast[row + 2 * first], &mMost[row + 2 * first]);
+        keepEnds(f1 + 2 * first + sx, rest + first, done - first, &mLeast[row + w + 2 * first], &mMost[row + w + 2 * first]);
+        for (int cx = from; cx < to; cx++) {
+            if (cx == first)
+                cx = done;
+            if (cx >= to)
+                break;
+            const int x0 = 2 * cx, xa = clampi(x0 + sx, 0, w - 1), xb = clampi(x0 + 1 + sx, 0, w - 1);
+            const int gr = r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1], gf = f0[xa] + f0[xb] + f1[xa] + f1[xb];
+            /*
+             * Ghost rejection: skip this block of the frame when it differs from the
+             * reference by more than noise would explain (the threshold grows with
+             * brightness, like shot noise). Moving things stay as in the first frame.
+             */
+            if (abs(gf - gr) > 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE) || !rest[cx])
+                continue;
+            s0[x0] += f0[xa];
+            s0[x0 + 1] += f0[xb];
+            s1[x0] += f1[xa];
+            s1[x0 + 1] += f1[xb];
+            const int cxs = clampi(cx + csx, 0, cw - 1);
+            su[cx] += fu[cxs];
+            sv[cx] += fv[cxs];
+            count[cx]++;
+        }
+    }
 }
 
 void NightMerger::add(const Frame &f, int *dx, int *dy) {
@@ -572,64 +706,22 @@ void NightMerger::add(const Frame &f, int *dx, int *dy) {
         return;
     mAligner.shiftOf(f, dx, dy);
     const int w = mRef.width, h = mRef.height, cw = w / 2, ch = h / 2;
-    const int sx = *dx, sy = *dy, csx = sx / 2, csy = sy / 2;
-    /* The blocks whose pixels all lie inside the moved frame go through the fast loop. */
-    int first = 0;
-    while (first < cw && (2 * first + sx < 0 || first + csx < 0))
-        first++;
-    int last = cw;
-    while (last > first && (2 * last - 1 + sx > w - 1 || last - 1 + csx > cw - 1))
-        last--;
     const int lw = (w + LOW - 1) / LOW, lh = (h + LOW - 1) / LOW;
     Buffer<uint8_t> low, still;
-    movedLuma(f, sx, sy, &low);
+    movedLuma(f, *dx, *dy, &low);
     stillBlocks(mLow, low, lw, lh, &still);
-    parallelFor(ch, [&](int c0, int c1) {
+    const int across = TILE / 2;  /* blocks of 2x2 pixels per tile */
+    parallelFor((ch + across - 1) / across, [&](int t0, int t1) {
         Buffer<uint8_t> rest(cw + 8);
-        for (int cy = c0; cy < c1; cy++) {
-            for (int x = 0; x < cw; x++)
-                rest[x] = still[(size_t)(cy / (LOW / 2)) * lw + x / (LOW / 2)] ? 255 : 0;
-            const uint8_t *r0 = &mRef.y[(size_t)(2 * cy) * w];
-            const uint8_t *r1 = r0 + w;
-            const uint8_t *f0 = &f.y[(size_t)clampi(2 * cy + sy, 0, h - 1) * w];
-            const uint8_t *f1 = &f.y[(size_t)clampi(2 * cy + 1 + sy, 0, h - 1) * w];
-            const uint8_t *fu = &f.u[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
-            const uint8_t *fv = &f.v[(size_t)clampi(cy + csy, 0, ch - 1) * cw];
-            uint16_t *s0 = &mSumY[(size_t)(2 * cy) * w];
-            uint16_t *s1 = s0 + w;
-            uint16_t *su = &mSumU[(size_t)cy * cw], *sv = &mSumV[(size_t)cy * cw];
-            uint8_t *count = &mCount[(size_t)cy * cw];
-            const int done = first + addBlocks(r0 + 2 * first, r1 + 2 * first, f0 + 2 * first + sx, f1 + 2 * first + sx,
-                                               fu + first + csx, fv + first + csx, last - first, GHOST_BASE,
-                                               rest.data() + first, s0 + 2 * first, s1 + 2 * first, su + first, sv + first, count + first);
-            for (int cx = 0; cx < cw; cx++) {
-                if (cx == first)
-                    cx = done;
-                if (cx >= cw)
-                    break;
-                int x0 = 2 * cx;
-                int xa = clampi(x0 + sx, 0, w - 1), xb = clampi(x0 + 1 + sx, 0, w - 1);
-                int gr = r0[x0] + r0[x0 + 1] + r1[x0] + r1[x0 + 1];
-                int gf = f0[xa] + f0[xb] + f1[xa] + f1[xb];
-                /*
-                 * Ghost rejection: skip this block of the frame when it differs from the
-                 * reference by more than noise would explain (the threshold grows with
-                 * brightness, like shot noise). Moving things stay as in the first frame.
-                 */
-                int thr = 4 * (GHOST_BASE + (gr >> 2) / GHOST_SLOPE);
-                if (abs(gf - gr) > thr || !rest[cx])
-                    continue;
-                s0[x0] += f0[xa];
-                s0[x0 + 1] += f0[xb];
-                s1[x0] += f1[xa];
-                s1[x0 + 1] += f1[xb];
-                int cxs = clampi(cx + csx, 0, cw - 1);
-                su[cx] += fu[cxs];
-                sv[cx] += fv[cxs];
-                count[cx]++;
+        for (int ty = t0; ty < t1; ty++)
+            for (int tx = 0; tx * across < cw; tx++) {
+                int sx = *dx, sy = *dy;
+                tileShift(mRef, f, tx * TILE, ty * TILE, &sx, &sy);
+                const int c0 = ty * across, c1 = std::min(ch, c0 + across);
+                const int from = tx * across, to = std::min(cw, from + across);
+                addTile(f, still, sx, sy, c0, c1, from, to, rest.data());
             }
-        }
-    });
+    }, 1);
     mFrames++;
 }
 
@@ -647,6 +739,8 @@ int NightMerger::average(Frame *out) {
             const size_t p = (size_t)(2 * cy) * w, j = (size_t)cy * cw;
             averageBlocks<2>(&mSumY[p], &mCount[j], cw, &out->y[p]);
             averageBlocks<2>(&mSumY[p + w], &mCount[j], cw, &out->y[p + w]);
+            for (size_t r : { p, p + w })
+                dropStray(&mSumY[r], &mLeast[r], &mMost[r], &mCount[j], cw, STRAY, &out->y[r]);
             averageBlocks<1>(&mSumU[j], &mCount[j], cw, &out->u[j]);
             averageBlocks<1>(&mSumV[j], &mCount[j], cw, &out->v[j]);
         }
@@ -656,21 +750,24 @@ int NightMerger::average(Frame *out) {
     mSumV = Buffer<uint16_t>();
     mCount = Buffer<uint8_t>();
     mLow = Buffer<uint8_t>();
+    mLeast = Buffer<uint8_t>();
+    mMost = Buffer<uint8_t>();
     mRef = Frame();
     mFrames = 0;
     return used;
 }
 
-int NightMerger::finish(Frame *out, bool night) {
+int NightMerger::finish(Frame *out, double lift, bool faces) {
     const int used = average(out);
 
     /* Chroma noise (the red/green blotches of dark areas), then the luma blotches. */
     smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA);
     denoiseLuma(out, NIGHT_NR);
-    if (night) {
+    if (lift > 0) {
         /* A light white balance, then open up the shadows. */
-        neutralizeCast(out, NIGHT_WB, nullptr, nullptr);
-        nightToneMap(out, NIGHT_LIFT);
+        neutralizeCast(out, NIGHT_WB, nullptr, nullptr, faces);
+        nightToneMap(out, lift);
+        naturalSkin(out);
     }
     return used;
 }
@@ -822,14 +919,109 @@ void smoothChroma(Frame *img, int radius, double sigma) {
     smoothPatches(img);
 }
 
-void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
+namespace {
+
+/*
+ * Brief: a soft step.
+ * Params: e0/e1 - where it begins and ends; x - position.
+ * Returns: 0 up to e0, 1 from e1 on, in between a smooth rise.
+ */
+double smooth(double e0, double e1, double x) {
+    double t = (x - e0) / (e1 - e0);
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return t * t * (3 - 2 * t);
+}
+
+}  // namespace
+
+void replaceDead(Frame *img, const std::vector<std::pair<int, int>> &at) {
+    /* Pixels around (x, y) up to in away get the mean of those out away, in a plane of w x h. */
+    auto fill = [](Buffer<uint8_t> *p, int w, int h, int x, int y, int in, int out) {
+        if (x < out || y < out || x >= w - out || y >= h - out)
+            return;
+        uint8_t *c = &(*p)[(size_t)y * w + x];
+        int sum = 0, n = 0;
+        for (int k = -out; k <= out; k++)
+            for (int q : { k * w - out, k * w + out, k - out * w, k + out * w }) {
+                sum += c[q];
+                n++;
+            }
+        for (int b = -in; b <= in; b++)
+            for (int a = -in; a <= in; a++)
+                c[b * w + a] = (uint8_t)((sum + n / 2) / n);
+    };
+    for (const auto &q : at) {
+        fill(&img->y, img->width, img->height, q.first, q.second, 2, 4);
+        fill(&img->u, img->width / 2, img->height / 2, q.first / 2, q.second / 2, 1, 2);
+        fill(&img->v, img->width / 2, img->height / 2, q.first / 2, q.second / 2, 1, 2);
+    }
+}
+
+void naturalSkin(Frame *img) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
-    /* Grey-world estimate: mean chroma of midtone samples (every other one each way). */
+    const int HALF = 64;  /* the table covers -64..63 levels from grey */
+    struct Move { int16_t u, v, strength; };  /* 1/256 levels, and 1/16 levels of colour */
+    std::vector<Move> moves(4 * HALF * HALF);
+    for (int v = -HALF; v < HALF; v++)
+        for (int u = -HALF; u < HALF; u++) {
+            Move &m = moves[(size_t)(v + HALF) * 2 * HALF + u + HALF];
+            const double strength = hypot(u, v), hue = atan2(v, u) * 180 / M_PI;
+            m = { 0, 0, (int16_t)lround(16 * strength) };
+            if (hue < SKIN_FROM || hue > SKIN_TO || strength < 3)
+                continue;
+            const bool pink = hue < SKIN_HUE;
+            const double sure = smooth(3.0, 8.0, strength) * (pink ? smooth(SKIN_FROM, SKIN_FROM + 28, hue)
+                                                                   : 1 - smooth(SKIN_HUE + 8, SKIN_TO, hue));
+            const double to = (hue + (SKIN_HUE - hue) * sure * (pink ? SKIN_FROM_PINK : SKIN_FROM_YELLOW)) * M_PI / 180;
+            const double more = strength + std::max(0.0, SKIN_COLOUR - strength) * sure * SKIN_PALE;
+            m.u = (int16_t)lround(256 * (more * cos(to) - u));
+            m.v = (int16_t)lround(256 * (more * sin(to) - v));
+        }
+    /* By brightness: from where on the colour is too strong for skin (1/16 levels), and how much the dark counts. */
+    int most[256], light[256];
+    for (int g = 0; g < 256; g++) {
+        most[g] = (int)lround(16 * SKIN_STRONG * g);
+        light[g] = (int)lround(256 * smooth(45.0, 90.0, g));
+    }
+    parallelFor(ch, [&](int c0, int c1) {
+        Buffer<uint8_t> luma(cw);
+        for (int cy = c0; cy < c1; cy++) {
+            const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
+            halveRows(r0, r0 + w, luma.data(), cw);
+            uint8_t *pu = &img->u[(size_t)cy * cw], *pv = &img->v[(size_t)cy * cw];
+            for (int x = 0; x < cw; x++) {
+                const int u = pu[x] - 128 + HALF, v = pv[x] - 128 + HALF;
+                if ((unsigned)u >= 2 * HALF || (unsigned)v >= 2 * HALF)
+                    continue;
+                const Move &m = moves[(size_t)v * 2 * HALF + u];
+                if (m.u == 0 && m.v == 0)
+                    continue;
+                /* fades out over the last fifth before the strongest colour of skin */
+                const int g = luma[x], room = most[g] - m.strength;
+                if (room <= 0 || light[g] == 0)
+                    continue;
+                const int part = std::min(256, room * 1280 / most[g]) * light[g] >> 8;
+                pu[x] = (uint8_t)clampi(pu[x] + ((m.u * part + 32768) >> 16), 0, 255);
+                pv[x] = (uint8_t)clampi(pv[x] + ((m.v * part + 32768) >> 16), 0, 255);
+            }
+        }
+    });
+}
+
+void neutralizeCast(Frame *img, double strength, int *castU, int *castV, bool faces) {
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    /*
+     * Grey-world estimate: mean chroma of midtone samples (every other one each way). With faces, things with
+     * a colour of their own don't count: a face or a red chair close to the camera would turn everything else
+     * blue. If hardly anything is grey, all samples have to do. Otherwise they do count, as they show what
+     * colour a lamp has.
+     */
     int64_t su = 0, sv = 0, sy = 0, n = 0;
+    int64_t allU = 0, allV = 0, allY = 0, all = 0;
     std::mutex lock;
     parallelFor(ch / 2, [&](int c0, int c1) {
         Buffer<uint8_t> luma(cw);
-        int64_t pu = 0, pv = 0, py = 0, pn = 0;
+        int64_t pu = 0, pv = 0, py = 0, pn = 0, qu = 0, qv = 0, qy = 0, qn = 0;
         for (int cy = 2 * c0; cy < 2 * c1; cy += 2) {
             const uint8_t *r0 = &img->y[(size_t)(2 * cy) * w];
             halveRows(r0, r0 + w, luma.data(), cw);
@@ -838,8 +1030,16 @@ void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
                 const int g = luma[cx];
                 if (g < WB_LUMA_MIN || g > WB_LUMA_MAX)
                     continue;
-                pu += u[cx] - 128;
-                pv += v[cx] - 128;
+                const int a = u[cx] - 128, b = v[cx] - 128;
+                qu += a;
+                qv += b;
+                qy += g;
+                qn++;
+                /* skin and other reds, and strong colours */
+                if (faces && ((b > 6 && 2 * b > -a && 16 * b > g) || 25 * (a * a + b * b) > g * g))
+                    continue;
+                pu += a;
+                pv += b;
                 py += g;
                 pn++;
             }
@@ -849,7 +1049,17 @@ void neutralizeCast(Frame *img, double strength, int *castU, int *castV) {
         sv += pv;
         sy += py;
         n += pn;
+        allU += qu;
+        allV += qv;
+        allY += qy;
+        all += qn;
     });
+    if (n < all / 8) {
+        su = allU;
+        sv = allV;
+        sy = allY;
+        n = all;
+    }
     if (castU) *castU = n ? (int)lround((double)su / n) : 0;
     if (castV) *castV = n ? (int)lround((double)sv / n) : 0;
     if (n < 1024 || strength <= 0)
@@ -1109,11 +1319,12 @@ void bilateralPlane(const Buffer<uint16_t> &p, int w, int h, double rangeSigma, 
  * Brief: add what a filter changed at half resolution to a plane, smoothly enlarged
  *        (weights 3/4 and 1/4 between half-resolution sample centres).
  * Params: full - the plane (w x h, even); filtered/orig - the half-resolution plane (sums
- *         of 2x2 samples) after and before the filter; dst - receives the plane (may be full).
+ *         of 2x2 samples) after and before the filter; white - the value of white in the plane; dst -
+ *         receives the plane (may be full).
  * Returns: nothing.
  */
 template <typename T>
-void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered, const Buffer<uint16_t> &orig, T *dst) {
+void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered, const Buffer<uint16_t> &orig, int white, T *dst) {
     const int hw = w / 2, hh = h / 2;
     parallelFor(h, [&](int y0, int y1) {
         std::vector<int16_t> col((size_t)hw + 2);
@@ -1125,7 +1336,7 @@ void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered,
             const int near = std::min(y / 2, hh - 1);
             const int far = (y & 1) ? std::min(near + 1, hh - 1) : std::max(near - 1, 0);
             const size_t a = (size_t)near * hw, b = (size_t)far * hw;
-            addUpsampledRow(full + (size_t)y * w, &filtered[a], &orig[a], &filtered[b], &orig[b], hw, col.data(),
+            addUpsampledRow(full + (size_t)y * w, &filtered[a], &orig[a], &filtered[b], &orig[b], hw, white, col.data(),
                             dst + (size_t)y * w);
         }
     });
@@ -1180,13 +1391,22 @@ void denoiseLuma(Frame *img, double strength) {
             out.insert(out.end(), img->y.begin() + (size_t)w * h, img->y.end());
         img->y.swap(out);
     }
-    Buffer<uint16_t> l1, l2, f1, f2, m1;
+    Buffer<uint16_t> l1, l2, l3, f1, f2, f3, m1, m2;
     downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
     downsum(l1.data(), lw1, h1, &l2);       /* level 2: quarter resolution, values x16 */
+    const int lw3 = lw2 / 2, h3 = h2 / 2;
+    const bool deep = lw2 % 2 == 0 && h2 % 2 == 0 && lw3 >= 64 && h3 >= 64;
+    if (deep)
+        downsum(l2.data(), lw2, h2, &l3);   /* level 3: an eighth, values x64 */
     auto smoothed = [&](const Buffer<uint16_t> &plane, int pw, int ph, int white, Buffer<uint16_t> *out) {
         NoiseScale noise;
         if (!noise.measure(plane.data(), pw, ph, white))
             return false;
+        /* Dark areas get brighter afterwards, and their noise with them. */
+        for (int i = 0; i < NoiseScale::BINS; i++) {
+            const double dark = 1 - (i + 0.5) / NoiseScale::BINS;
+            noise.sigma[i] *= 1 + NR_DARK * dark * dark;
+        }
         const double sigma = noise.prepare();
         Buffer<uint16_t> even(plane);
         NoiseScale::apply(noise.to, &even);
@@ -1194,15 +1414,32 @@ void denoiseLuma(Frame *img, double strength) {
         NoiseScale::apply(noise.back, out);
         return true;
     };
-    /* Push the level-2 changes into level 1, then smooth level 1 itself. */
-    const bool two = smoothed(l2, lw2, h2, 16 * 255, &f2);
+    /* Push each level's changes into the next finer one, then smooth that one. */
+    if (deep && smoothed(l3, lw3, h3, 64 * 255, &f3)) {
+        m2.resize(l2.size());
+        addUpsampled(l2.data(), lw2, h2, f3, l3, 16 * 255, m2.data());
+    }
+    const bool three = !m2.empty();
+    const bool two = smoothed(three ? m2 : l2, lw2, h2, 16 * 255, &f2) || three;
     if (two) {
         m1.resize(l1.size());
-        addUpsampled(l1.data(), lw1, h1, f2, l2, m1.data());
+        addUpsampled(l1.data(), lw1, h1, f2.empty() ? m2 : f2, l2, 4 * 255, m1.data());
     }
     const bool one = smoothed(two ? m1 : l1, lw1, h1, 4 * 255, &f1);
-    if (one || two)
-        addUpsampled(img->y.data(), w, h, one ? f1 : m1, l1, img->y.data());
+    if (one || two) {
+        /*
+         * Now that the noise is gone, small things can stand out a little more from what is around them: the
+         * difference to the smoothed picture grows, except for what is too small to be sure of.
+         */
+        Buffer<uint16_t> &clean = one ? f1 : m1;
+        Buffer<uint16_t> soft;
+        bilateralPlane(clean, lw1, h1, 4000, &soft);
+        parallelFor(h1, [&](int y0, int y1) {
+            for (int y = y0; y < y1; y++)
+                crispRow(&clean[(size_t)y * lw1], &soft[(size_t)y * lw1], lw1, CRISP_LEAST, CRISP_MOST, CRISP, &clean[(size_t)y * lw1]);
+        });
+        addUpsampled(img->y.data(), w, h, clean, l1, 255, img->y.data());
+    }
 
     /* What is left is the grain of single pixels: soften it. */
     GrainLimit limit;
@@ -1378,14 +1615,15 @@ class Look {
     /*
      * Brief: set up the curve.
      * Params: gain - how much brighter the whole picture gets, as a factor for light; brightest - the
-     *         light of the picture's bright end, before that.
+     *         light of the picture's bright end, before that; punch - 1 to go on from the knee as steeply
+     *         as the camera's curve, which makes everything bright nearly white; less keeps it darker.
      */
-    Look(double gain, double brightest)
+    Look(double gain, double brightest, double punch)
         : mGain(gain), mReach(std::min(HDR_RANGE, gain * brightest)), mBase(toValue(KNEE)) {
         /* Continue with the slope the camera's curve has at the knee, in levels per doubling of the light. */
         const double slope = (toValue(KNEE * 1.3) - toValue(KNEE / 1.3)) / (2 * log2(1.3));
         mStops = log2(std::max(mReach, 1.0) / KNEE);
-        mBend = std::max(0.0, slope * mStops / (255 - mBase) - 1);
+        mBend = punch * std::max(0.0, slope * mStops / (255 - mBase) - 1);
     }
 
     /*
@@ -1514,7 +1752,7 @@ double balance(Frame *img) {
     const double gain = keyGain(below(0.5), below(1 - KEY_OVER));
     if (fabs(gain - 1) < 0.03)
         return 1;
-    const Look look(gain, below(1 - HDR_BLOWN));
+    const Look look(gain, below(1 - HDR_BLOWN), 1);
     uint8_t luma[256];
     int colour[256];  /* how much stronger the colours get, of 256 */
     for (int v = 0; v < 256; v++) {
@@ -1645,7 +1883,7 @@ void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer
 
 }  // namespace
 
-void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift) {
+void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift, double punch, double most) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
     out->width = w;
@@ -1655,7 +1893,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         *out = frames[0];
         return;
     }
-    const bool lit = count > 2;  /* there is a +2 EV frame */
+    bool lit = count > 2;  /* there is a +2 EV frame */
     out->y.resize((size_t)w * h);
     out->u.resize((size_t)cw * ch);
     out->v.resize((size_t)cw * ch);
@@ -1669,11 +1907,6 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
      * dark ring that raw -2 EV values drew around lamps); then highlights are
      * compressed with a smooth curve and the shadows lifted locally.
      */
-    auto smooth = [](double e0, double e1, double x) {
-        double t = (x - e0) / (e1 - e0);
-        t = t < 0 ? 0 : (t > 1 ? 1 : t);
-        return t * t * (3 - 2 * t);
-    };
     /*
      * -2 EV, reference, +2 EV; twice the reference's usual weight is 255. The first two go by the
      * brightest colour: once red clips, warm light turns pale, long before its luma is at white.
@@ -1700,6 +1933,31 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     }, 1);
     for (int v = 0; v < 256; v++)
         light[1][v] = (uint16_t)lround(LIGHT * toLight(v));
+
+    /*
+     * The bright frame took longer. If the hand moved meanwhile it is blurred, and must not soften the dark
+     * areas: compare how strong the edges are in both, where both are neither clipped nor black.
+     */
+    double crisp = 1;
+    if (lit) {
+        double a = 0, b = 0;
+        for (int y = 9; y < h - 9; y += 7) {
+            const int by = clampi(y + dy[2], 0, h - 1);
+            const uint8_t *r = &frames[1].y[(size_t)y * w], *s = &frames[2].y[(size_t)by * w];
+            for (int x = 8; x + 11 < w; x += 3) {
+                const int p = r[x], q = r[x + 3], bx = x + dx[2];
+                if (abs(p - q) < 24 || std::max(p, q) > 150 || std::min(p, q) < 12 || bx < 0 || bx + 3 >= w)
+                    continue;
+                a += abs(light[1][p] - light[1][q]);
+                b += abs(light[2][s[bx]] - light[2][s[bx + 3]]);
+            }
+        }
+        crisp = a > 0 ? b / a : 1;
+        if (crisp < BLURRED)
+            lit = false;
+    }
+    if (info)
+        info->crisp = crisp;
 
     /* Raw weights of each block, from its luma. */
     Buffer<uint8_t> wmap[3], tmp[3], peaks(ln);  /* peaks: the brightest colour of each block */
@@ -1805,7 +2063,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     for (size_t j = 0; j < ln; j++) {
         const int a = wmap[0][j], b = wmap[1][j], d = wmap[2][j];
         wmap[0][j] = share(a, b, d);
-        wmap[2][j] = share(d, a, b);
+        wmap[2][j] = std::min(share(d, a, b), (uint8_t)lround(255 * most));
     }
 
     /* How bright the scene is: from the reference where it isn't clipped, above that from the dark frame. */
@@ -1830,7 +2088,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         return (i + 0.5) * step / LIGHT;
     };
     const double gain = keyGain(below(0.5), below(1 - KEY_OVER)), brightest = below(1 - HDR_BLOWN);
-    const Look look(gain, brightest);
+    const Look look(gain, brightest, punch);
     if (info) {
         info->range = brightest;
         info->bright = (double)over / samples;
@@ -1926,6 +2184,10 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 ex[i] = { level[2 * i], level[2 * i + 1] };
                 cu[i] = u;
                 cv[i] = v;
+            }
+            if (lit && most < 1) {  /* the reference is merged from several */
+                stayNearRow(level[2], LIGHT / 200, w, level[4]);
+                stayNearRow(level[3], LIGHT / 200, w, level[5]);
             }
             atLeastRow(level[2], light[1][RESP_REF_MAX], w, level[0]);
             atLeastRow(level[3], light[1][RESP_REF_MAX], w, level[1]);

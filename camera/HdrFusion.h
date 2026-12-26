@@ -133,12 +133,12 @@ class NightMerger {
     /*
      * Brief: average the sums, reduce what noise is left and hand the result over
      *        (the merger is empty afterwards).
-     * Params: out - receives the merged image; night - also balance the colours a little and
-     *         open up the shadows, the look of the night mode. Without it the result
-     *         looks like a single photo, with less noise.
+     * Params: out - receives the merged image; lift - also balance the colours a little and
+     *         open up the shadows that much, the look of the night mode. With 0 the result
+     *         looks like a single photo, with less noise; faces - see neutralizeCast().
      * Returns: how many frames went into the merge.
      */
-    int finish(Frame *out, bool night);
+    int finish(Frame *out, double lift, bool faces = false);
 
     /*
      * Brief: like finish(), but only the average, without any noise reduction or look.
@@ -155,12 +155,23 @@ class NightMerger {
     void shiftOf(const Frame &f, int *dx, int *dy) const { mAligner.shiftOf(f, dx, dy); }
 
   private:
+    /*
+     * Brief: add one tile of a frame to the sums.
+     * Params: f - the frame; still - per LOW x LOW block of the reference, 0 where something moved; sx/sy - the
+     *         tile's shift; c0/c1/from/to - its rows and columns, in blocks of 2x2 pixels; rest - room for a
+     *         row of such blocks.
+     * Returns: nothing.
+     */
+    void addTile(const Frame &f, const Buffer<uint8_t> &still, int sx, int sy, int c0, int c1, int from, int to,
+                 uint8_t *rest);
+
     Frame mRef;
     Aligner mAligner;
     int mFrames = 0;
     Buffer<uint16_t> mSumY, mSumU, mSumV;       /* per pixel / chroma sample */
     Buffer<uint8_t> mCount;                     /* frames used, per 2x2 block */
     Buffer<uint8_t> mLow;                       /* the reference's luma, a mean per 8x8 pixels */
+    Buffer<uint8_t> mLeast, mMost;              /* per pixel, the darkest and the brightest of all frames */
 };
 
 /*
@@ -191,10 +202,27 @@ void smoothChroma(Frame *img, int radius, double sigma);
  *        midtones (grey world) and removes a share of it, scaled by brightness.
  * Params: img - the image, changed in place; strength - share removed (0..1,
  *         0 only measures); castU/castV - out (may be null): the measured
- *         mean U/V offsets from neutral.
+ *         mean U/V offsets from neutral; faces - the picture probably shows a face from
+ *         close by, whose colour isn't a cast.
  * Returns: nothing.
  */
-void neutralizeCast(Frame *img, double strength, int *castU, int *castV);
+void neutralizeCast(Frame *img, double strength, int *castU, int *castV, bool faces = false);
+
+/*
+ * Brief: replace dead pixels of the sensor, which are dark in every picture, by what is around them.
+ * Params: img - a picture in the sensor's full size, changed in place; at - their places, x and y.
+ * Returns: nothing.
+ */
+void replaceDead(Frame *img, const std::vector<std::pair<int, int>> &at);
+
+/*
+ * Brief: bring skin closer to its natural hue. Lamps, screens and the camera turn parts of a face violet,
+ *        pink or green; skin of all people only differs in brightness and strength of colour, hardly in hue.
+ *        Strong colours and everything that isn't near that hue stay as they are.
+ * Params: img - the image, changed in place.
+ * Returns: nothing.
+ */
+void naturalSkin(Frame *img);
 
 /*
  * Brief: estimate the luma noise level of an image (robust to texture).
@@ -238,16 +266,21 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
  *         when count is 3, a dark one and the 0 EV one when it is 2 (any other count copies frames[0]); dx/dy -
  *         offsets from align(); out - receives the fused image; info - if not
  *         null, receives what was measured, for the log; lift - how much the
- *         shadows are lifted (see nightToneMap), 0 leaves them alone.
+ *         shadows are lifted (see nightToneMap), 0 leaves them alone; punch - how steeply bright areas
+ *         rise towards white: 1 like the camera's own curve, 0 keeps them as dark as possible; most - the
+ *         largest share of the +2 EV frame in dark areas: less than 1 if the 0 EV one is itself merged from
+ *         several, so that all of them help against the noise.
  * Returns: nothing.
  */
 struct FuseInfo {
     double range = 1;        /* the scene's bright end in linear light; 1 is the white of the 0 EV frame */
     double bright = 0;       /* share of the picture that is brighter than that white, 0..1 */
     double gain = 1;         /* how much brighter the whole picture was made, in linear light */
+    double crisp = 1;        /* how strong edges are in the +2 EV frame, compared with the 0 EV one */
 };
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info = nullptr,
-          double lift = 0);
+          double lift = 0,
+          double punch = 0.3, double most = 1);
 
 /*
  * Brief: give a picture that needs no merging the overall brightness that fuse() would give it.

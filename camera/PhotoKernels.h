@@ -482,9 +482,33 @@ inline int blockRow(const uint8_t *const *r, int n, uint8_t *d) {
         const uint16x4_t p = vpadd_u16(vpadd_u16(vget_low_u16(s0), vget_high_u16(s0)),
                                        vpadd_u16(vget_low_u16(s1), vget_high_u16(s1)));
         const uint8x8_t m = vshrn_n_u16(vcombine_u16(p, p), 4);
-        vst1_lane_u32(reinterpret_cast<uint32_t *>(d + b), vreinterpret_u32_u8(m), 0);
+        const uint32_t four = vget_lane_u32(vreinterpret_u32_u8(m), 0);
+        memcpy(d + b, &four, 4);  /* the address may be odd */
     }
     return b;
+}
+
+/*
+ * Brief: bring out the detail of a row: differences to a smoothed picture grow.
+ * Params: s - the row (up to 16383); soft - the same row of the smoothed picture; n - length; least - smaller
+ *         differences stay as they are, and all lose as much before they grow; most - larger ones grow like this
+ *         one; share - how much they grow, of 256; d - receives n values, may be s.
+ * Returns: nothing.
+ */
+inline void crispRow(const uint16_t *s, const uint16_t *soft, int n, int least, int most, int share, uint16_t *d) {
+    const int16x8_t low = vdupq_n_s16((int16_t)least), high = vdupq_n_s16((int16_t)(most - least)), zero = vdupq_n_s16(0);
+    int x = 0;
+    for (; x + 8 <= n; x += 8) {
+        const int16x8_t v = vreinterpretq_s16_u16(vld1q_u16(s + x));
+        const int16x8_t e = vsubq_s16(v, vreinterpretq_s16_u16(vld1q_u16(soft + x))), sign = vshrq_n_s16(e, 15);
+        const int16x8_t part = vminq_s16(vmaxq_s16(vsubq_s16(vabsq_s16(e), low), zero), high);
+        const int16x8_t more = vshrq_n_s16(vmulq_n_s16(part, (int16_t)share), 8);
+        vst1q_u16(d + x, vreinterpretq_u16_s16(vmaxq_s16(vaddq_s16(v, vsubq_s16(veorq_s16(more, sign), sign)), zero)));
+    }
+    for (; x < n; x++) {
+        const int e = s[x] - soft[x], part = std::min(std::max(abs(e) - least, 0), most - least) * share >> 8;
+        d[x] = (uint16_t)std::max(0, s[x] + (e < 0 ? -part : part));
+    }
 }
 
 /* The weights of the 16-bit luma filter, like Range8. */
@@ -754,12 +778,13 @@ inline void padRow(const T *s, int n, int r, T *d) {
  *        half resolution samples are sums of 4.
  * Params: s - the row (2 * n samples); nf/no - filtered and original samples of the
  *         nearer half resolution row; ff/fo - of the row further away; n - samples in
- *         them; col - room for n + 2 numbers; d - receives the row (may be s).
+ *         them; maxv - the largest value a sample of the row can have; col - room for n + 2 numbers; d -
+ *         receives the row (may be s).
  * Returns: nothing.
  */
 template <typename T>
 inline void addUpsampledRow(const T *s, const uint16_t *nf, const uint16_t *no, const uint16_t *ff,
-                            const uint16_t *fo, int n, int16_t *col, T *d) {
+                            const uint16_t *fo, int n, int maxv, int16_t *col, T *d) {
     /* Between the two rows first. The changes are below 8000, see Range16, so 16 bits are enough. */
     int16_t *c = col + 1;
     int x = 0;
@@ -774,7 +799,6 @@ inline void addUpsampledRow(const T *s, const uint16_t *nf, const uint16_t *no, 
     c[n] = c[n - 1];
 
     /* Then between the columns: samples 2x and 2x + 1 lie on either side of half resolution sample x. */
-    const int maxv = sizeof(T) == 1 ? 255 : 1020;
     x = 0;
     for (; x + 8 <= n; x += 8) {
         const int16x8_t m = vld1q_s16(c + x);
@@ -842,6 +866,82 @@ inline int addBlocks(const uint8_t *r0, const uint8_t *r1, const uint8_t *f0, co
 const int MAX_FRAMES = 15;
 
 /*
+ * Brief: keep the darkest and the brightest value each pixel of a row has had, where its block counts.
+ * Params: f - this frame's row, already moved; still - per block (2 pixels), 255 if nothing moved there, else
+ *         0; n - blocks; least/most - 2 * n values each, changed in place.
+ * Returns: nothing.
+ */
+inline void keepEnds(const uint8_t *f, const uint8_t *still, int n, uint8_t *least, uint8_t *most) {
+    int c = 0;
+    for (; c + 8 <= n; c += 8) {
+        const uint8x8_t s = vld1_u8(still + c);
+        const uint8x8x2_t z = vzip_u8(s, s);
+        const uint8x16_t s2 = vcombine_u8(z.val[0], z.val[1]), v = vld1q_u8(f + 2 * c);
+        /* moving things become 255 or 0 and never win */
+        vst1q_u8(least + 2 * c, vminq_u8(vld1q_u8(least + 2 * c), vornq_u8(v, s2)));
+        vst1q_u8(most + 2 * c, vmaxq_u8(vld1q_u8(most + 2 * c), vandq_u8(v, s2)));
+    }
+    for (; c < n; c++)
+        for (int k = 2 * c; k < 2 * c + 2; k++)
+            if (still[c]) {
+                least[k] = std::min(least[k], f[k]);
+                most[k] = std::max(most[k], f[k]);
+            }
+}
+
+/*
+ * Brief: now and then a pixel of the sensor loses most of its light or gets far too much, and a mean over a few
+ *        frames keeps such a spot as a dot. Where the darkest or the brightest value is far from the mean, take the
+ *        mean without it.
+ * Params: s - the sums of a row; least/most - the ends; count - per block (2 pixels), samples in the sums; n -
+ *         blocks; far - from how many levels on; d - the means, changed in place.
+ * Returns: nothing.
+ */
+inline void dropStray(const uint16_t *s, const uint8_t *least, const uint8_t *most, const uint8_t *count, int n, int far,
+                      uint8_t *d) {
+    const uint8x16_t limit = vdupq_n_u8((uint8_t)far);
+    for (int c = 0; c < n; c += 8) {
+        int end = std::min(c + 8, n);
+        if (c + 8 <= n) {  /* mostly there is none */
+            const uint8x16_t v = vld1q_u8(d + 2 * c);
+            const uint8x16_t off = vmaxq_u8(vqsubq_u8(v, vld1q_u8(least + 2 * c)), vqsubq_u8(vld1q_u8(most + 2 * c), v));
+            const uint64x2_t any = vreinterpretq_u64_u8(vcgtq_u8(off, limit));
+            if ((vgetq_lane_u64(any, 0) | vgetq_lane_u64(any, 1)) == 0)
+                end = c;
+        }
+        for (int b = c; b < end; b++)
+            for (int k = 2 * b; k < 2 * b + 2; k++) {
+                int sum = s[k], left = count[b];
+                if (left < 3)
+                    continue;
+                if (d[k] - least[k] > far) {
+                    sum -= least[k];
+                    left--;
+                }
+                if (most[k] - d[k] > far) {
+                    sum -= most[k];
+                    left--;
+                }
+                d[k] = (uint8_t)((sum + left / 2) / left);
+            }
+    }
+}
+
+/*
+ * Brief: how different two tiles of 64 x 64 pixels are.
+ * Params: a/b - their first pixels; stride - bytes from row to row, the same for both.
+ * Returns: the sum of the differences in every other row.
+ */
+inline uint32_t tileDifference(const uint8_t *a, const uint8_t *b, int stride) {
+    uint16x8_t sum = vdupq_n_u16(0);  /* at most 128 additions of 2 * 255 */
+    for (int y = 0; y < 64; y += 2)
+        for (int x = 0; x < 64; x += 16)
+            sum = vpadalq_u8(sum, vabdq_u8(vld1q_u8(a + y * stride + x), vld1q_u8(b + y * stride + x)));
+    const uint64x2_t s = vpaddlq_u32(vpaddlq_u16(sum));
+    return (uint32_t)(vgetq_lane_u64(s, 0) + vgetq_lane_u64(s, 1));
+}
+
+/*
  * Brief: turn one row of sums into means.
  * Params: s - the sums, scale samples per block; count - per block, how many
  *         samples are in each sum (1..MAX_FRAMES); n - blocks; d - receives
@@ -906,8 +1006,13 @@ struct ShadowGain {
     }
 };
 
-/* brightenRow(): differences to the surroundings of more levels than that are edges and don't grow any further. */
-const int CLARITY_MOST = 48;
+/*
+ * brightenRow(): differences to the surroundings grow up to this many levels. Larger ones are edges: they get less, and
+ * nothing from CLARITY_END on, or they would get a dark and a bright line.
+ */
+const int CLARITY_MOST = 24, CLARITY_END = 72;
+/* brightenRow(): a pixel that is more levels than that brighter than its surroundings doesn't belong to them. */
+const int OWN_LIGHT = 10;
 
 /*
  * Brief: square root.
@@ -983,7 +1088,13 @@ inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const D
         const uint8x8_t none = vmovn_u16(vcltq_u16(norm, vdupq_n_u16(64)));
         const uint8x8_t alike = divide(a0, a1, vmaxq_u16(norm, vdupq_n_u16(1)));
         const uint8x8_t any = vmax_u8(c, vrshrn_n_u16(vsraq_n_u16(plain, plain, 8), 8));  /* / 255 */
-        const uint8x8_t dark = vmvn_u8(vbsl_u8(none, any, alike));
+        /*
+         * Where something bright begins, the pixels in between belong to the dark side. If they were brightened
+         * like it, they would become a bright line: so pixels that are clearly brighter than their surroundings
+         * only get what fits their own brightness.
+         */
+        const uint8x8_t around = vmax_u8(vbsl_u8(none, any, alike), vqsub_u8(c, vdup_n_u8(OWN_LIGHT)));
+        const uint8x8_t dark = vmvn_u8(around);
         const uint16x8_t cube = vmull_u8(vshrn_n_u16(vmull_u8(dark, dark), 8), dark);
         /* what comes on top of the pixels, 8 fraction bits */
         const int16x8_t add = vqrdmulhq_n_s16(vreinterpretq_s16_u16(vshrq_n_u16(cube, 1)), gain.lift);
@@ -992,14 +1103,16 @@ inline void brightenRow(const uint8_t *luma, const uint8_t *const *node, const D
          * The differences count most around medium brightness. In the dark they are mostly noise, and
          * bright things would turn white.
          */
-        const uint8x8_t around = vmvn_u8(dark);
         const uint8x8x2_t around2 = vzip_u8(around, around);
         const int16x8_t clear = vqrdmulhq_n_s16(vreinterpretq_s16_u16(vshlq_n_u16(vmull_u8(around, dark), 1)), (int16_t)clarity);
         const int16x8x2_t clear2 = vzipq_s16(clear, clear);
-        const int16x8_t most = vdupq_n_s16(CLARITY_MOST << 7), least = vdupq_n_s16(-(CLARITY_MOST << 7));
+        const int16x8_t most = vdupq_n_s16(CLARITY_MOST), end = vdupq_n_s16(CLARITY_END);
         auto apart = [&](uint8x8_t p, uint8x8_t a, int16x8_t c) {
-            const int16x8_t d = vshlq_n_s16(vreinterpretq_s16_u16(vsubl_u8(p, a)), 7);
-            return vqrdmulhq_s16(vmaxq_s16(vminq_s16(d, most), least), c);
+            const int16x8_t d = vreinterpretq_s16_u16(vsubl_u8(p, a)), size = vabsq_s16(d);
+            const int16x8_t edge = vmaxq_s16(vshrq_n_s16(vsubq_s16(end, size), 1), vdupq_n_s16(0));
+            const int16x8_t part = vminq_s16(vminq_s16(size, most), edge);
+            const int16x8_t sign = vshrq_n_s16(d, 15);
+            return vqrdmulhq_s16(vshlq_n_s16(vsubq_s16(veorq_s16(part, sign), sign), 7), c);
         };
         auto lighter = [&](uint8_t *p, const int16x8x2_t &a) {
             const uint8x16_t s = vld1q_u8(p);
@@ -1077,6 +1190,25 @@ inline Rgb toRgb(int y, int u, int v) {
     v -= 128;
     return { clampi(y + ((359 * v + 128) >> 8), 0, 255), clampi(y - ((88 * u + 183 * v + 128) >> 8), 0, 255),
              clampi(y + ((454 * u + 128) >> 8), 0, 255) };
+}
+
+/*
+ * Brief: a single picture has pixels that are far too dark or too bright. Keep it near another one that has none.
+ * Params: ref - n brightnesses of the good one; slack - how far they may be apart where it is black; n - length;
+ *         e - those of the other one on the same scale, changed in place: at most 3/8 and slack away.
+ * Returns: nothing.
+ */
+inline void stayNearRow(const uint16_t *ref, int slack, int n, uint16_t *e) {
+    int x = 0;
+    for (; x + 8 <= n; x += 8) {
+        const uint16x8_t r = vld1q_u16(ref + x);
+        const uint16x8_t d = vaddq_u16(vaddq_u16(vshrq_n_u16(r, 2), vshrq_n_u16(r, 3)), vdupq_n_u16((uint16_t)slack));
+        vst1q_u16(e + x, vmaxq_u16(vminq_u16(vld1q_u16(e + x), vqaddq_u16(r, d)), vqsubq_u16(r, d)));
+    }
+    for (; x < n; x++) {
+        const int d = (ref[x] >> 2) + (ref[x] >> 3) + slack;
+        e[x] = (uint16_t)clampi(e[x], std::max(0, ref[x] - d), std::min(65535, ref[x] + d));
+    }
 }
 
 /*

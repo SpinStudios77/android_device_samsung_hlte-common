@@ -155,22 +155,32 @@ static const char SHOT_MODE_SMART[] = "10";
 static const char SHOT_MODE_NONE[] = "0";
 /*
  * The series: how many pictures, for normal photos, at night and for HDR. Number 0 is the dark one, 1 is only
- * 1 EV darker and never used, 2 is 1 EV brighter and used for HDR, from SMART_FIRST on they are normal.
+ * 1 EV darker and never used, 2 is 1 EV brighter and used for dark areas, from SMART_FIRST on they are normal.
  */
 #define SMART_FRAMES 6
 #define NIGHT_SERIES 7
-#define HDR_SERIES 4
+#define HDR_SERIES 6
 #define SMART_FIRST 3
-/* Pictures kept for a photo: the dark one and one of the normal ones, or all of them in dim light. */
+/* Pictures kept for a photo: the dark one and one of the normal ones, or all but number 1 in dim light. */
 #define BRIGHT_FRAMES 2
-#define DIM_FRAMES (1 + SMART_FRAMES - SMART_FIRST)
+#define DIM_FRAMES (2 + SMART_FRAMES - SMART_FIRST)
+/*
+ * The largest share of the bright picture in dark areas. It has the light of two normal ones, and the camera smears
+ * less in it: edges were 1.4 times as strong there.
+ */
+#define BRIGHT_SHARE 0.5
 /* The share of clipped pixels from which on the dark one is used. */
 #define SMART_CLIPPED 0.0005
 /* How much dark areas are brightened (hdr::nightToneMap), and the share of a colour cast that is taken away. */
 #define SMART_LIFT 1.0
 #define HDR_LIFT 1.4
 #define NIGHT_LIFT 1.6
+/* The same for the front camera: its photos show faces, and hair has to stay dark. */
+#define FRONT_LIFT 0.6
 #define PHOTO_WHITE_BALANCE 0.25
+/* How bright lamps and skies get, see hdr::fuse(): the HDR mode is there to hold them back. */
+#define HDR_PUNCH 0.0
+#define PHOTO_PUNCH 0.3
 static const char SCENE_MODE_HDR[] = "hdr";
 static const char SCENE_MODE_NIGHT[] = "night";
 
@@ -215,12 +225,20 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 /* Smallest picture that gets it (all front camera photo sizes from 1280x720 up). */
 #define PHOTO_NR_MIN_PIXELS (1280 * 720)
 #define PHOTO_NR_PROP "persist.vendor.camera.photo_nr"
+/* "1" while the autofocus searches (FocusHelper.cpp), and how long a photo waits for it at most. */
+#define FOCUS_BUSY_PROP "camera.focus.busy"
+/* Dead pixels of the back camera's sensor, if somebody has looked for them: "x,y;x,y;..." in its full size. */
+#define DEAD_PIXELS_PROP "persist.camera.dead_pixels"
+#define SENSOR_WIDTH 4128
+#define SENSOR_HEIGHT 3096
+#define FOCUS_WAIT_MS 1300
 
 struct PhotoNr {
     std::mutex lock;
     bool pending = false;    /* takePicture ran: the next compressed image is a photo */
     bool busy = false;       /* the worker is processing one (later ones pass untouched) */
     int quality = 95;        /* jpeg-quality of the pending photo */
+    bool front = false;      /* it is from the front camera */
     std::thread worker;
 };
 static PhotoNr gPhotoNr;
@@ -951,6 +969,24 @@ static hdr::ExifInfo shot_exif(camera_device_t *vendor, const std::string &setti
     return exif;
 }
 
+/**
+ * The known dead pixels of the back camera's sensor.
+ * @return their places, x and y
+ */
+static std::vector<std::pair<int, int>> dead_pixels()
+{
+    char value[PROPERTY_VALUE_MAX];
+    std::vector<std::pair<int, int>> list;
+    property_get(DEAD_PIXELS_PROP, value, "");
+    int x, y, length;
+    for (const char *p = value; sscanf(p, "%d,%d%n", &x, &y, &length) == 2; p += length + 1) {
+        list.push_back({ x, y });
+        if (p[length] != ';')
+            break;
+    }
+    return list;
+}
+
 /*
  * Brief: worker of one multi-frame capture: HDR fuses the -2/0/+2 EV bracket,
  *        night averages the same-exposure burst as frames arrive; then encode a
@@ -983,12 +1019,10 @@ static void shot_worker()
     hdr::Frame result;
     int used = 0;
 
-    if (mode == SHOT_HDR) {
+    if (mode == SHOT_HDR && !series) {
         hdr::Frame bracket[HDR_FRAMES];
         while (used < HDR_FRAMES && shot_next_frame(&bracket[used]))
             used++;
-        if (series && used == HDR_FRAMES)
-            std::swap(bracket[1], bracket[2]);  /* the bright one comes before the normal one */
         auto t1 = std::chrono::steady_clock::now();
         int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
         hdr::FuseInfo info;
@@ -996,8 +1030,17 @@ static void shot_worker()
         if (complete)
             hdr::align(bracket, used, HDR_REF_FRAME, dx, dy);
         auto t2 = std::chrono::steady_clock::now();
-        if (complete)
-            hdr::fuse(bracket, used, dx, dy, &result, &info, HDR_LIFT);
+        const double lift = camera == 0 ? HDR_LIFT : FRONT_LIFT;
+        /*
+         * People move, and the front camera's other two pictures only help where the normal one is white. If
+         * nothing is, they would only bring noise and holes.
+         */
+        const bool alone = complete && camera != 0 && hdr::clippedShare(bracket[HDR_REF_FRAME]) < SMART_CLIPPED;
+        if (alone) {
+            result = std::move(bracket[HDR_REF_FRAME]);
+            info.gain = hdr::balance(&result);
+        } else if (complete)
+            hdr::fuse(bracket, used, dx, dy, &result, &info, lift, HDR_PUNCH);
         else if (used > 0)
             result = std::move(bracket[std::min(used - 1, HDR_REF_FRAME)]);
         for (int i = 0; i < HDR_FRAMES; i++)
@@ -1005,24 +1048,33 @@ static void shot_worker()
         auto t3 = std::chrono::steady_clock::now();
         hdr::denoiseLuma(&result, HDR_NR_STRENGTH);
         hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA);
-        hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr);
+        hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
+        if (alone)
+            hdr::nightToneMap(&result, lift);
+        hdr::naturalSkin(&result);
         ALOGI("HDR: %d frames %dx%d, shifts (%d,%d) (%d,%d), capture %lld ms, align %lld ms, "
               "fuse %lld ms, denoise %lld ms", used, result.width, result.height, dx[0], dy[0],
               dx[2], dy[2], ms(t0, t1), ms(t1, t2), ms(t2, t3),
               ms(t3, std::chrono::steady_clock::now()));
         ALOGI("HDR: brightest parts at %.1f x white, %.1f %% brighter than white, made %.2f x as bright",
               info.range, 100 * info.bright, info.gain);
-    } else if (series) {  /* a normal photo, or the back camera's night mode */
+    } else if (series) {  /* the back camera */
         auto arrived = t0;  /* of the last frame */
         const bool several = expected > BRIGHT_FRAMES;  /* the normal ones are merged */
+        const int first = several ? 2 : 1;              /* number of the first normal one, here */
+        const std::vector<std::pair<int, int>> dead = dead_pixels();
         hdr::NightMerger merger;
-        hdr::Frame f, dark;
+        hdr::Frame f, dark, bright;
         char shifts[64] = "";
         while (used < expected && shot_next_frame(&f)) {
             arrived = std::chrono::steady_clock::now();
+            if (f.width == SENSOR_WIDTH && f.height == SENSOR_HEIGHT)
+                hdr::replaceDead(&f, dead);
             if (used == 0) {
                 dark = std::move(f);
-            } else if (used == 1) {
+            } else if (used < first) {
+                bright = std::move(f);
+            } else if (used == first) {
                 if (several)
                     merger.start(std::move(f));
                 else
@@ -1036,40 +1088,45 @@ static void shot_worker()
             f = hdr::Frame();
             used++;
         }
-        if (several && used > 1)
+        if (several && used > first)
             merger.average(&result);
-        else if (used == 1)
-            result = std::move(dark);  /* better than nothing */
+        else if (used > 0 && used <= first)
+            result = std::move(used == 1 ? dark : bright);  /* better than nothing */
         auto t1 = std::chrono::steady_clock::now();
         hdr::FuseInfo info;
         const double clipped = used > 0 ? hdr::clippedShare(result) : 0;
-        if (clipped >= SMART_CLIPPED && dark.width > 0) {
-            int dx[2] = {0}, dy[2] = {0};
+        if ((clipped >= SMART_CLIPPED || bright.width > 0) && dark.width > 0 && used > first) {
+            int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
             if (several) {
                 merger.shiftOf(dark, &dx[0], &dy[0]);
+                if (bright.width > 0)
+                    merger.shiftOf(bright, &dx[2], &dy[2]);
             } else {
                 hdr::Aligner aligner;
                 aligner.setReference(result);
                 aligner.shiftOf(dark, &dx[0], &dy[0]);
             }
-            hdr::Frame both[2] = { std::move(dark), std::move(result) };
-            hdr::fuse(both, 2, dx, dy, &result, &info, 0);
+            const int count = bright.width > 0 ? 3 : 2;
+            hdr::Frame all[HDR_FRAMES] = { std::move(dark), std::move(result), std::move(bright) };
+            hdr::fuse(all, count, dx, dy, &result, &info, 0, mode == SHOT_HDR ? HDR_PUNCH : PHOTO_PUNCH, BRIGHT_SHARE);
         } else if (used > 1) {
             info.gain = hdr::balance(&result);
         }
         dark = hdr::Frame();
+        bright = hdr::Frame();
         auto t2 = std::chrono::steady_clock::now();
         const double noise = used > 0 ? hdr::estimateNoise(result) : 0;
         if (used > 0) {
             hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH);
             hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA);
-            hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr);
-            hdr::nightToneMap(&result, mode == SHOT_NIGHT ? NIGHT_LIFT : SMART_LIFT);
+            hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
+            hdr::nightToneMap(&result, mode == SHOT_NIGHT ? NIGHT_LIFT : mode == SHOT_HDR ? HDR_LIFT : SMART_LIFT);
+            hdr::naturalSkin(&result);
         }
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms, highlights %lld ms, noise "
-              "(%.1f) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright", SHOT_NAME[mode], used, result.width, result.height,
+              "(%.1f) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright, bright one %.2f", SHOT_NAME[mode], used, result.width, result.height,
               shifts, ms(t0, arrived), ms(arrived, t1), ms(t1, t2), noise, ms(t2, std::chrono::steady_clock::now()),
-              100 * clipped, info.range, info.gain);
+              100 * clipped, info.range, info.gain, info.crisp);
     } else {
         auto arrived = t0;  /* of the last frame */
         hdr::NightMerger merger;
@@ -1089,7 +1146,7 @@ static void shot_worker()
             used++;
         }
         if (used > 0)
-            merger.finish(&result, true);
+            merger.finish(&result, camera == 0 ? NIGHT_LIFT : FRONT_LIFT, camera != 0);
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms", SHOT_NAME[mode], used,
               result.width, result.height, shifts, ms(t0, arrived), ms(t0, std::chrono::steady_clock::now()));
     }
@@ -1156,8 +1213,8 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.armed = true;
     gShot.series = mode == SHOT_SMART ? SMART_FRAMES : id != 0 ? 0 : mode == SHOT_NIGHT && gNightSeries ? NIGHT_SERIES :
                    mode == SHOT_HDR && gHdrSeries ? HDR_SERIES : 0;
-    if (mode == SHOT_NIGHT && gShot.series)
-        gShot.expected = 1 + NIGHT_SERIES - SMART_FIRST;
+    if (mode != SHOT_SMART && gShot.series)
+        gShot.expected = 2 + gShot.series - SMART_FIRST;
     gShot.owed = gShot.series ? gShot.series : mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     gShot.received = 0;
     gShot.frames.clear();
@@ -1199,7 +1256,7 @@ static bool shot_take_frame(const camera_memory_t *data)
         return true;
     if (gShot.series) {
         const int number = gShot.series - 1 - gShot.owed;
-        if (number == 1 || (number == 2 && gShot.mode != SHOT_HDR))
+        if (number == 1 || (number == 2 && gShot.expected == BRIGHT_FRAMES))
             return true;  /* one of the exposures in between */
     }
     const uint8_t *p = (const uint8_t *)data->data;
@@ -1216,6 +1273,7 @@ static bool shot_take_frame(const camera_memory_t *data)
         std::lock_guard<std::mutex> nrLock(gPhotoNr.lock);
         gPhotoNr.pending = property_get_bool(PHOTO_NR_PROP, true);
         gPhotoNr.quality = gShot.quality;
+        gPhotoNr.front = gShot.camera != 0;
         return false;
     }
     hdr::Frame f;
@@ -1263,16 +1321,18 @@ static void photo_nr_arm(int id)
     std::lock_guard<std::mutex> lock(gPhotoNr.lock);
     gPhotoNr.pending = !video && property_get_bool(PHOTO_NR_PROP, true);
     gPhotoNr.quality = quality > 0 ? quality : 95;
+    gPhotoNr.front = id != 0;
 }
 
 /*
  * Brief: worker for one regular photo: decode the HAL's JPEG, reduce its noise,
  *        re-encode it with the original EXIF and send it to the app. If any step
  *        fails, the original JPEG is sent unchanged.
- * Params: jpeg - the HAL's JPEG (moved in); quality - jpeg-quality to encode with.
+ * Params: jpeg - the HAL's JPEG (moved in); quality - jpeg-quality to encode with; faces - it is from
+ *         the front camera.
  * Returns: nothing.
  */
-static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality)
+static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces)
 {
     using clock = std::chrono::steady_clock;
     auto ms = [](clock::time_point a, clock::time_point b) {
@@ -1287,6 +1347,8 @@ static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality)
     if (ok) {
         hdr::denoiseLuma(&img, PHOTO_NR_STRENGTH);
         hdr::smoothChroma(&img, PHOTO_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+        hdr::neutralizeCast(&img, PHOTO_WHITE_BALANCE, nullptr, nullptr, faces);
+        hdr::naturalSkin(&img);
     }
     auto t2 = clock::now();
     ok = ok && hdr::recodeJpeg(img, quality, jpeg.data(), jpeg.size(), &out) && !out.empty();
@@ -1333,7 +1395,7 @@ static bool photo_nr_take(const camera_memory_t *data)
         gPhotoNr.worker.join();  /* not busy: the previous one has finished */
     gPhotoNr.busy = true;
     gPhotoNr.worker = std::thread(photo_nr_worker, std::vector<uint8_t>(p, p + data->size),
-                                  gPhotoNr.quality);
+                                  gPhotoNr.quality, gPhotoNr.front);
     return true;
 }
 
@@ -1798,6 +1860,25 @@ void camera_release_recording_frame(struct camera_device * device,
     VENDOR_CALL(device, release_recording_frame, opaque);
 }
 
+/**
+ * Before a photo: if the autofocus is just looking for the sharpest place, give it the time to get there. The
+ * camera program would stop the lens in the middle of it.
+ * @param device camera
+ */
+static void let_focus_settle(struct camera_device *device)
+{
+    if (CAMERA_ID(device) != 0 || !fixed_set_params || !fixed_set_params[0] ||
+            !strstr(fixed_set_params[0], "focus-mode=continuous") || strstr(fixed_set_params[0], "recording-hint=true"))
+        return;
+    int waited = 0;
+    while (waited < FOCUS_WAIT_MS && property_get_bool(FOCUS_BUSY_PROP, false)) {
+        usleep(15000);
+        waited += 15;
+    }
+    if (waited > 0)
+        ALOGI("waited %d ms for the focus", waited);
+}
+
 int camera_auto_focus(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -1807,6 +1888,7 @@ int camera_auto_focus(struct camera_device * device)
         return -EINVAL;
 
 
+    let_focus_settle(device);
     return VENDOR_CALL(device, auto_focus);
 }
 
@@ -1829,6 +1911,7 @@ int camera_take_picture(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
+    let_focus_settle(device);
     int id = CAMERA_ID(device);
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
