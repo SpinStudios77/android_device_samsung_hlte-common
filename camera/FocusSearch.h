@@ -79,6 +79,14 @@ public:
         const float dim = view.light > 0 ? powf(1000 / fmaxf(view.light, 20), LIGHT_POWER) : 1;
         const float f = mRaw * dim;
         mMiddle *= dim;
+        /* How much the values jitter while the lens rests: noise, and the hand. */
+        bool rests = mPictures > HISTORY;
+        for (int h : mHistory)
+            rests = rests && h == mLens;
+        if (rests) {
+            mNoise += (fminf(0.2f, 1.25f * fabsf(f - mLast) / (f + mLast)) - mNoise) * 0.08f;
+            mShapeNoise += (fminf(0.6f, distance(mShape, mLastShape)) - mShapeNoise) * 0.08f;
+        }
         const int before = mLens;
         if (seconds > 0.005f && seconds < 0.5f)
             mInterval += (seconds - mInterval) / 4;
@@ -144,7 +152,20 @@ private:
     static constexpr float DARK_PEAK = 2;       /* a peak must be that much higher than the lowest value there, */
     static constexpr float WEAK = 4 * NOTHING;  /* and also where the sharpness is that low */
     static constexpr float BEND = 0.015f;   /* three values that bend more than that make a peak */
-    static constexpr float RECHECK_SECONDS = 1.2f;  /* after a search, small changes have to wait that long */
+    /*
+     * After a search, small changes have to wait FIRST_LOOK seconds. If looking again doesn't make the picture sharper by
+     * the factor WORTH_IT, the lens stays, and the next time it has to wait twice as long, up to LAST_LOOK. Else the picture
+     * would never be calm in a hand.
+     */
+    static constexpr float FIRST_LOOK = 2.5f, LAST_LOOK = 16, WORTH_IT = 1.12f;
+    /* The same for bigger changes, if the search ended within SAME_PLACE of where it began. */
+    static constexpr float FIRST_CHANGE = 0.3f, LAST_CHANGE = 5;
+    static const int SAME_PLACE = 8;
+    /*
+     * After a tap the values cover only the place, PLACE_AREA of the picture. If it has at least HALF_AS_SHARP of the
+     * sharpness that this part of the whole picture had on average, the lens is right for it already.
+     */
+    static constexpr float PLACE_AREA = 0.028f, HALF_AS_SHARP = 0.5f;
     static const int ROUNDS = 3;            /* probe and climb at most that often */
     static const int SAMPLES = 64;
 
@@ -195,7 +216,7 @@ private:
      * Returns: true if so.
      */
     bool close() const {
-        return !mOnce && mBlurryMiddle && mView.around > 0 && mView.texture > PLAIN_TEXTURE && mView.texture > CLOSE_TEXTURE * mView.around;
+        return !mOnce && mBlurryMiddle && mMiddle < 0.5f * mMiddleReference && mView.around > 0 && mView.texture > PLAIN_TEXTURE && mView.texture > CLOSE_TEXTURE * mView.around;
     }
 
     /* Brief: begin a phase. Params: p - which. Returns: nothing. */
@@ -205,9 +226,15 @@ private:
         mCalm = 0;
     }
 
-    /* Brief: wait for a calm picture, then search. Params: none. Returns: nothing. */
-    void wait() {
+    /*
+     * Brief: wait for a calm picture, then search.
+     * Params: small - only to see whether it could be a little sharper: never searches everything.
+     * Returns: nothing.
+     */
+    void wait(bool small = false) {
         enter(WAIT);
+        mSmall = small;
+        mFromLens = mLens;
         mRound = 0;
         mSwept = false;
     }
@@ -357,10 +384,10 @@ private:
          * three before. A sweep only looks for the rough place, it can start earlier. */
         const float now = mSlow ? f + past(0) : f + past(0) + past(1);
         const float then = mSlow ? past(1) + past(2) : past(2) + past(3) + past(4);
-        const bool calm = mInPhase > (mSlow ? CALM - 2 : CALM) && fabsf(now / then - 1) < (mNeedSweep ? 0.12f : 0.035f) &&
-                          distance(mShape, mLastShape) < 0.12f;
+        const bool calm = mInPhase > (mSlow ? CALM - 2 : CALM) && fabsf(now / then - 1) < (mNeedSweep ? 0.12f : 0.035f + mNoise) &&
+                          distance(mShape, mLastShape) < 0.12f + 1.3f * mShapeNoise;
         mCalm = calm ? mCalm + 1 : 0;
-        if (mCalm < 2 && mInPhase < (mOnce ? 4 : 30))
+        if (mCalm < 2 && mInPhase < (mOnce ? 4 : mSlow ? 8 : 15))
             return;
         const bool dark = mView.light > 0 && mView.light < DARK;
         if (mRaw < NOTHING && (dark || mView.texture < 3 * PLAIN_TEXTURE)) {
@@ -429,7 +456,8 @@ private:
         if (mInPhase <= DELAY || at != mLens)
             return;
         mSum += f;
-        if (++mSeen < (mSlow || mOnce ? 1 : 2))
+        /* Noise needs more pictures for the same certainty. */
+        if (++mSeen < (mSlow || mOnce ? 1 : 2) + (mNoise > 0.02f) + (mNoise > 0.045f))
             return;
         add(at, mSum / mSeen);
         mSum = 0;
@@ -456,16 +484,32 @@ private:
         const float side = fmaxf(up, down);
         /* If the three values bend like a peak does, it can be calculated even if it is a little beside them. */
         const float bend = up > 0 && down > 0 ? 2 * logf(here) - logf(up) - logf(down) : 0;
-        const float beside = bend > BEND ? PROBE_STEP / 2.0f * logf(up / down) / bend : 1000;
+        const float beside = bend > BEND + mNoise ? PROBE_STEP / 2.0f * logf(up / down) / bend : 1000;
         if (fabsf(beside) < 1.3f * PROBE_STEP)
             p = mBase + beside;
+        if (mSmall && mRound == 1) {
+            /* How much sharper than here it would be at the peak, as far as the three values tell. */
+            const float gain = fabsf(beside) < 1.3f * PROBE_STEP ? expf(bend / 2 * beside * beside / (PROBE_STEP * PROBE_STEP)) : side / here;
+            if (gain < WORTH_IT + mNoise) {
+                mPatience = fminf(LAST_LOOK, 2 * mPatience);
+                settle((float)mBase, mFound);
+                return;
+            }
+            mPatience = FIRST_LOOK;
+        }
         const bool peaked = here >= side * (1 - SAME) || fabsf(beside) < 1.3f * PROBE_STEP;
         const bool plain = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
-        if (!mSwept && best < least * PLAIN && plain) {
+        const bool alike = best < least * (PLAIN + 1.5f * mNoise);
+        const bool fine = mOnce && here > HALF_AS_SHARP * PLACE_AREA * mWhole;
+        if (!mSwept && alike && fine) {
+            settle((float)mBase);
+            return;
+        }
+        if (!mSwept && alike && (plain || mSmall)) {
             settle((float)mBase, false);    /* something plain: searching would only make the picture jump */
             return;
         }
-        if (!mSwept && best < least * PLAIN) {
+        if (!mSwept && alike) {
             /* Everything looks alike: the peak is far away, or there is nothing to see. */
             sweep();
             return;
@@ -517,6 +561,12 @@ private:
         if (++mSeen < 3)
             return;
         mReference = mSum / mSeen;
+        mSmooth = mReference;
+        mMiddleReference = mMiddle;
+        if (!mSmall) {
+            mPatience = FIRST_LOOK;
+            mCaution = abs(mLens - mFromLens) <= SAME_PLACE ? fminf(LAST_CHANGE, 3 * mCaution) : FIRST_CHANGE;
+        }
         for (int i = 0; i < CELLS; i++)
             mReferenceShape[i] = mShape[i];
         enter(WATCH);
@@ -526,26 +576,30 @@ private:
 
     /* Brief: stay until the scene has changed for a few pictures. Params: f - sharpness. Returns: nothing. */
     void onWatch(float f) {
-        const float r = f / mReference;
+        mSmooth += (f - mSmooth) * 0.25f;   /* single pictures jitter */
+        if (!mOnce)
+            mWhole = mFound ? mSmooth : 1e30f;
+        const float r = mSmooth / mReference;
         if (mOnce || mRaw < NOTHING)
             return;
         const float d = distance(mShape, mReferenceShape);
-        const bool changed = r < 0.75f || r > 1.33f || d > 0.45f;
+        const bool changed = r < 0.72f - mNoise || r > 1.4f + mNoise || d > 0.45f + mShapeNoise;
         mCalm = changed ? mCalm + 1 : 0;
-        /*
-         * A little closer or farther only makes the picture a little blurry. So look again whenever something has
-         * changed a bit and the picture has come to rest, but not all the time.
-         */
-        mMoved = r < 0.95f || r > 1.06f || d > 0.15f ? mMoved + 1 : 0;
-        const bool rest = fabsf(f / mLast - 1) < 0.03f && distance(mShape, mLastShape) < 0.1f;
-        mResting = rest ? mResting + 1 : 0;
-        if (mMoved >= 6 && mResting >= 5 && mInPhase * mInterval > RECHECK_SECONDS) {
+        /* at once if it's another place */
+        if ((mCalm >= 6 && mInPhase * mInterval > mCaution) || (mCalm >= 2 && d > 0.9f + mShapeNoise)) {
+            mLooked = false;
             wait();
             return;
         }
-        if (mCalm >= 5 || (mCalm >= 2 && d > 0.9f)) {   /* at once if it's another place, like one that was tapped */
-            mLooked = false;
-            wait();
+        /*
+         * A little closer or farther only makes the picture a little blurry. So look again when something has changed a
+         * bit and the picture has come to rest, but not all the time.
+         */
+        mMoved = r < 0.9f - mNoise || r > 1.15f + mNoise || d > 0.25f + 1.3f * mShapeNoise ? mMoved + 1 : 0;
+        const bool rest = fabsf(f / mLast - 1) < 0.03f + 1.5f * mNoise && distance(mShape, mLastShape) < 0.1f + 1.3f * mShapeNoise;
+        mResting = rest ? mResting + 1 : 0;
+        if (mMoved >= 8 && mResting >= 5 && mInPhase * mInterval > mPatience) {
+            wait(true);
             return;
         }
         /* Something came close and the lens looks past it. If it wasn't found, don't try it over and over. */
@@ -572,6 +626,14 @@ private:
     float mTop = 0;                         /* the highest mRaw of a sweep */
     bool mBlurryMiddle = false, mLooked = false;
     int mPast2 = 0;                         /* watching: pictures in a row with something close in the middle */
+    float mMiddleReference = 0;             /* sharpness of the middle where the lens settled */
+    float mNoise = 0.01f, mShapeNoise = 0.05f;  /* how much sharpness and its distribution jitter from picture to picture */
+    float mSmooth = 0;                      /* watching: the sharpness without the jitter */
+    float mPatience = FIRST_LOOK;           /* seconds until a small change may start a search */
+    float mWhole = 1e30f;                   /* sharpness of the whole picture when it was last in focus, huge if it wasn't */
+    bool mSmall = false;                    /* the search is for a small change */
+    float mCaution = FIRST_CHANGE;          /* seconds until a bigger change may start one */
+    int mFromLens = 0;                      /* where the lens was before it */
     int mFrom = 0;                          /* where a sweep began, and whether it is at its second part */
     bool mRest = false;
     float mLast = 1, mReference = 0;
