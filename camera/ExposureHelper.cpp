@@ -43,15 +43,16 @@
     F(TsAeFlash_GetState) F(TsAeFlash_SetState) F(TsAeFrameBuffer_Reset) F(TsAeLibGetVersion) F(TsAeResouce_GetCurrentSceneNumber) \
     F(TsAeResource_FlashGetValue) F(TsAeResource_GetAeEntry) F(TsAeResource_GetAeProperty) F(TsAeResource_GetFlashCon_MainFlash) \
     F(TsAeResource_GetSceneQty) F(TsAeResource_GetValue) F(TsAeResource_Init) F(TsAeResource_SetConfigData) F(TsAeState_Init) \
-    F(TsAe_Adb_Print) F(TsAe_Get_DebugInfo) F(TsAe_HDR_Params)
+    F(TsAe_Adb_Print) F(TsAe_Get_DebugInfo)
 
-/* Their places in the table of addresses; the last two are the functions that are changed here. */
+/* Their places in the table of addresses; the last three are the functions that are changed here. */
 enum {
 #define PLACE(name) AT_##name,
     FORWARDED(PLACE)
 #undef PLACE
     AT_TsAeState_Main,
     AT_TsAE_AntiShake_set,
+    AT_TsAe_HDR_Params,
     COUNT
 };
 
@@ -83,6 +84,7 @@ const char *const NAMES[COUNT] = {
 #undef NAME
     "TsAeState_Main",
     "TsAE_AntiShake_set",
+    "TsAe_HDR_Params",
 };
 
 /*
@@ -115,6 +117,8 @@ const float GAIN_GROWS = 2.0f;
  * longer exposures are better. Below the second value it is switched on again, both for some pictures in a row.
  */
 const int SHORT = 1256, LONGER_FROM = 2240, LONGER_UNTIL = 2016, SURE = 5;
+/* The bright picture of a series gets four times the light, but is exposed for 1/8 s at most, both in 1/256 powers of two. */
+const int TWO_STOPS = 512, SERIES_LONGEST = 768;
 /* Places of the exposure time and the gain in what TsAeResource_GetValue() returns, in bytes. */
 const int TIME_AT = 0x1c, GAIN_AT = 0x1e;
 
@@ -340,4 +344,23 @@ extern "C" __attribute__((visibility("default"))) int TsAE_AntiShake_set(int on,
         longer = false;
     setSteady();
     return 0;
+}
+
+/*
+ * Brief: the camera program asks for the exposures of a series of three pictures: a dark one, a normal one and a bright one.
+ * In dim light Samsung's bright one has more gain, up to ISO 5600, and the pictures that follow keep that gain although they
+ * should be normal ones. So it only gets a longer exposure here, as far as that goes.
+ * Params: set - gets three times what, gain and time, 16 bits each; b/c/d - whatever else the camera program passes.
+ * Returns: whatever Samsung's function returns.
+ */
+extern "C" __attribute__((visibility("default"))) int TsAe_HDR_Params(int set, int b, int c, int d) {
+    const int result = ((Function)gExposureCalls[AT_TsAe_HDR_Params])(set, b, c, d);
+    int16_t *const v = (int16_t *)set;  /* of each picture: something unknown, the gain, the time */
+    const int normalGain = v[4], normalTime = v[5];
+    int16_t &brightGain = v[7], &brightTime = v[8];
+    if (brightGain != normalGain) {
+        brightGain = (int16_t)normalGain;
+        brightTime = (int16_t)std::min(normalTime, std::max(normalTime - TWO_STOPS, SERIES_LONGEST));
+    }
+    return result;
 }
