@@ -1,0 +1,4 @@
+# Charge limit and fast charging
+allow hal_lineage_health_default { sysfs_batteryinfo sysfs_fast_charge }:dir r_dir_perms;
+allow hal_lineage_health_default { sysfs_batteryinfo sysfs_fast_charge }:file rw_file_perms;
+allow hal_lineage_health_default sysfs_batteryinfo:lnk_file r_file_perms;

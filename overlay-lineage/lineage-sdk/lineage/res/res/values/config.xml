@@ -151,4 +151,7 @@
          (pocket, ear or a hand close to the glass; idle ~135, finger on the glass ~1000). -->
     <string name="config_proximityCheckOnWakeRawNode" translatable="false">/sys/class/sensors/proximity_sensor/raw_data</string>
     <integer name="config_proximityCheckOnWakeRawNearThreshold">400</integer>
+
+    <!-- Charging control: goes on charging this many percent below the limit -->
+    <integer name="config_chargingControlBatteryRechargeMargin">5</integer>
 </resources>

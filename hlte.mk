@@ -76,7 +76,12 @@ PRODUCT_AAPT_PREF_CONFIG := xxhdpi
 
 # Doze
 PRODUCT_PACKAGES += \
-    SamsungDoze
+    SamsungDoze \
+    sensors.samsung_pickup
+
+# Charging control and fast charging in Settings > Battery
+PRODUCT_PACKAGES += \
+    vendor.lineage.health-service.default
 
 # Compile the apps people open most completely. Without this they run interpreted from the day a
 # build is flashed until Android's nightly optimisation has seen them used for a while (measured:

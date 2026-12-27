@@ -143,3 +143,16 @@ $(call soong_config_set,bionic_legacy,sdk_version_overrides,/system/vendor/lib/l
 
 # Power HAL: double tap to wake toggles LOLZ's doubletap2wake
 $(call soong_config_set,qtipower,tap_to_wake_node,/sys/android_touch/doubletap2wake)
+
+# Charging control: the kernel holds the battery between two percentages. The phone runs from the
+# cable then, but the percentage comes from the voltage and sinks a little after stopping. Without
+# "bypass", Android leaves a distance between both, see config_chargingControlBatteryRechargeMargin.
+HLTE_BATTERY := /sys/class/power_supply/battery
+$(call soong_config_set,lineage_health,charging_control_charging_path,$(HLTE_BATTERY)/charging_enabled)
+$(call soong_config_set,lineage_health,charging_control_limit_start_path,$(HLTE_BATTERY)/charge_control_start_threshold)
+$(call soong_config_set,lineage_health,charging_control_limit_stop_path,$(HLTE_BATTERY)/charge_control_end_threshold)
+$(call soong_config_set_bool,lineage_health,charging_control_supports_limit,true)
+$(call soong_config_set_bool,lineage_health,charging_control_supports_bypass,false)
+$(call soong_config_set,lineage_health,fast_charge_node,/sys/kernel/fast_charge/force_fast_charge)
+$(call soong_config_set,lineage_health,fast_charge_value_none,0)
+$(call soong_config_set,lineage_health,fast_charge_value_fast_charge,1)

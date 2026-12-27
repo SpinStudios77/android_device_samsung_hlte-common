@@ -13,3 +13,6 @@
 
 # Sensor Library
 /(vendor|system/vendor)/lib/libsensirion_h_2.so         u:object_r:vendor_sensor_lib_file:s0
+
+# Fast charging (hal_lineage_health_default.te)
+/sys/kernel/fast_charge(/.*)?                                 u:object_r:sysfs_fast_charge:s0

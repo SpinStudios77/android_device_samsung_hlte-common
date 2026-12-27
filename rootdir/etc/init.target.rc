@@ -488,6 +488,11 @@ on boot
     mkdir /data/misc/radio/hatp 0775 radio system
 
 # Permissions for Charging
+    restorecon_recursive /sys/kernel/fast_charge
+    chown system system /sys/kernel/fast_charge/force_fast_charge
+    chown system system /sys/class/power_supply/battery/charging_enabled
+    chown system system /sys/class/power_supply/battery/charge_control_start_threshold
+    chown system system /sys/class/power_supply/battery/charge_control_end_threshold
     chown system radio /sys/class/power_supply/battery/batt_reset_soc
     chown system radio /sys/class/power_supply/battery/update
     chown system radio /sys/class/power_supply/battery/factory_mode
