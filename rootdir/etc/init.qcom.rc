@@ -320,6 +320,8 @@ on post-fs-data
 
     # Display Control
     chown system system /sys/devices/virtual/lcd/panel/panel/auto_brightness
+    # The kernel only stores the first value, so that outdoor mode works from the first time on
+    write /sys/devices/virtual/lcd/panel/panel/auto_brightness 0
     chown system system /sys/devices/virtual/mdnie/mdnie/accessibility
     chown system system /sys/devices/virtual/mdnie/mdnie/mode
     chown system system /sys/devices/virtual/mdnie/mdnie/mode_max
