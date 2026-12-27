@@ -2693,6 +2693,11 @@ int camera_get_camera_info(int camera_id, struct camera_info *info)
      */
     for (int i = 1; rv && i < INFO_TRIES; i++) {
         ALOGW("camera %d doesn't answer yet (%d), try %d", camera_id, rv, i + 1);
+        if (i == 2) {
+            /* It had more than 10 seconds: it isn't busy, it is stuck. */
+            property_set(DAEMON_RESTART_PROP, "1");
+            sleep(2);
+        }
         usleep(INFO_PAUSE_US);
         rv = gVendorModule->get_camera_info(camera_id, info);
     }
