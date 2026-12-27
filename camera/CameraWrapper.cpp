@@ -493,8 +493,121 @@ typedef struct wrapper_camera_device {
     camera_device_t *vendor;
 } wrapper_camera_device_t;
 
+/*
+ * Brief: the time.
+ * Params: none.
+ * Returns: milliseconds (CLOCK_MONOTONIC).
+ */
+static int64_t now_ms()
+{
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+/*
+ * The HAL asks the camera program (mm-qcamera-daemon) for nearly everything and waits for the answer, in some places forever. If the
+ * program is stuck, the call never comes back: no app gets a picture any more until the phone is restarted. So every call is noted in
+ * gHalCalls while it runs, and hal_guard() looks after them.
+ */
+#define HAL_CALLS 16            /* calls that can be noted at the same time; the service has fewer threads */
+#define HAL_STUCK_MS 12000      /* a call that takes longer won't come back; opening a camera may take 5 s on a busy phone */
+
+static struct {
+    std::atomic<int64_t> since; /* when it began, see now_ms(); 0 = free */
+    std::atomic<const char *> name;
+} gHalCalls[HAL_CALLS];
+
+static std::mutex gGuardLock;                   /* for gGuardCond */
+static std::condition_variable gGuardCond;      /* wakes hal_guard() */
+static std::atomic<bool> gGuardIdle{false};     /* hal_guard() sleeps until the next call */
+
+static void rescue(const char *why);
+
+/*
+ * Brief: find the call into the HAL that has been running longest.
+ * Params: name - out, its name (NULL: not wanted).
+ * Returns: when it began, 0 if none is running.
+ */
+static int64_t oldest_hal_call(const char **name)
+{
+    int64_t oldest = 0;
+    for (auto &call : gHalCalls) {
+        const int64_t since = call.since.load();
+        if (since && (!oldest || since < oldest)) {
+            oldest = since;
+            if (name)
+                *name = call.name.load();
+        }
+    }
+    return oldest;
+}
+
+/*
+ * Brief: thread that looks after the calls into the HAL: rescue() if one takes longer than HAL_STUCK_MS. Sleeps while there are none.
+ * Params: none.
+ * Returns: never.
+ */
+static void hal_guard()
+{
+    std::unique_lock<std::mutex> lock(gGuardLock);
+    for (;;) {
+        const char *name = "";
+        const int64_t since = oldest_hal_call(&name);
+        if (!since) {
+            gGuardIdle = true;
+            gGuardCond.wait(lock, [] { return oldest_hal_call(NULL) != 0; });
+            gGuardIdle = false;
+            continue;
+        }
+        const int64_t left = since + HAL_STUCK_MS - now_ms();
+        if (left <= 0)
+            rescue(name);
+        gGuardCond.wait_for(lock, std::chrono::milliseconds(left > 0 ? left : HAL_STUCK_MS));
+    }
+}
+
+/* Notes a call into the HAL as long as the object exists. */
+class HalCall {
+public:
+    /*
+     * Brief: note the call, start hal_guard() with the first one, wake it if it sleeps.
+     * Params: name - of the function, for the log; has to stay valid.
+     */
+    explicit HalCall(const char *name) : mCall(-1)
+    {
+        static std::once_flag started;
+        std::call_once(started, [] { std::thread(hal_guard).detach(); });
+        for (int i = 0; i < HAL_CALLS && mCall < 0; i++) {
+            int64_t free = 0;
+            if (gHalCalls[i].since.compare_exchange_strong(free, now_ms())) {
+                gHalCalls[i].name = name;
+                mCall = i;
+            }
+        }
+        if (gGuardIdle) {
+            std::lock_guard<std::mutex> lock(gGuardLock);
+            gGuardCond.notify_one();
+        }
+    }
+
+    /* Brief: the call has come back. */
+    ~HalCall()
+    {
+        if (mCall >= 0)
+            gHalCalls[mCall].since = 0;
+    }
+
+    HalCall(const HalCall &) = delete;
+    HalCall &operator=(const HalCall &) = delete;
+
+private:
+    int mCall;                  /* place in gHalCalls, -1 if there was none */
+};
+
 #define VENDOR_CALL(device, func, ...) ({ \
     wrapper_camera_device_t *__wrapper_dev = (wrapper_camera_device_t*) device; \
+    HalCall __call(#func); \
     __wrapper_dev->vendor->ops->func(__wrapper_dev->vendor, ##__VA_ARGS__); \
 })
 
@@ -971,18 +1084,6 @@ static void shot_join_worker()
 
 static std::atomic<int64_t> gPhotoGiven{-PHOTO_END_MS}; /* when the app got the last photo, see now_ms() */
 static int64_t gFocusBegan = -LATE_CANCEL_MS;           /* when the app asked for the focus last */
-
-/*
- * Brief: the time.
- * Params: none.
- * Returns: milliseconds (CLOCK_MONOTONIC).
- */
-static int64_t now_ms()
-{
-    timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
-}
 
 /*
  * Brief: the camera program (mm-qcamera-daemon) is stuck. It doesn't recover from that, every later start of the camera would
@@ -2369,7 +2470,10 @@ static int camera_device_close(hw_device_t* device)
 
     wrapper_dev = (wrapper_camera_device_t*) device;
 
-    wrapper_dev->vendor->common.close((hw_device_t*)wrapper_dev->vendor);
+    {
+        HalCall call("close");
+        wrapper_dev->vendor->common.close((hw_device_t*)wrapper_dev->vendor);
+    }
     if (wrapper_dev->base.ops)
         free(wrapper_dev->base.ops);
     free(wrapper_dev);
@@ -2443,9 +2547,12 @@ static int camera_device_open(const hw_module_t* module, const char* name,
         torch_camera_opening();
         torch_released = true;
 
-        rv = gVendorModule->common.methods->open(
-                (const hw_module_t*)gVendorModule, name,
-                (hw_device_t**)&(camera_device->vendor));
+        {
+            HalCall call("open");
+            rv = gVendorModule->common.methods->open(
+                    (const hw_module_t*)gVendorModule, name,
+                    (hw_device_t**)&(camera_device->vendor));
+        }
         if (rv) {
             ALOGE("vendor camera open fail");
             goto fail;
@@ -2558,6 +2665,9 @@ int camera_get_number_of_cameras(void)
     return gVendorModule->get_number_of_cameras();
 }
 
+#define INFO_TRIES 4            /* how often the HAL is asked about a camera; it waits 5 s for the camera program each time */
+#define INFO_PAUSE_US 300000    /* pause between two tries */
+
 /*
  * Brief: camera_module_t::get_camera_info - the vendor info plus the fields a
  *        module API 2.x must fill (the 1.0 blob leaves them unset).
@@ -2576,6 +2686,16 @@ int camera_get_camera_info(int camera_id, struct camera_info *info)
     /* The vendor module is API 1.0: it fills facing and orientation only. */
     memset(info, 0, sizeof(*info));
     int rv = gVendorModule->get_camera_info(camera_id, info);
+
+    /*
+     * After rescue(), the camera program and this service start at the same time. If the program isn't ready for the first
+     * question, the HAL gets no answer, and Android would believe that the phone has no cameras until the next restart.
+     */
+    for (int i = 1; rv && i < INFO_TRIES; i++) {
+        ALOGW("camera %d doesn't answer yet (%d), try %d", camera_id, rv, i + 1);
+        usleep(INFO_PAUSE_US);
+        rv = gVendorModule->get_camera_info(camera_id, info);
+    }
 
     /* Fields that a 2.x module must provide */
     info->device_version = CAMERA_DEVICE_API_VERSION_1_0;
