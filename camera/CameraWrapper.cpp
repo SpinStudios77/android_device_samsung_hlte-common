@@ -39,6 +39,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <math.h>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -174,7 +175,6 @@ static const char SHOT_MODE_NONE[] = "0";
 /* The share of clipped pixels from which on the dark one is used. */
 #define SMART_CLIPPED 0.0005
 /* How much dark areas are brightened (hdr::nightToneMap), and the share of a colour cast that is taken away. */
-#define SMART_LIFT 1.0
 #define HDR_LIFT 1.4
 #define NIGHT_LIFT 1.6
 /* The same for the front camera: its photos show faces, and hair has to stay dark. */
@@ -197,6 +197,19 @@ static const char SCENE_MODE_NIGHT[] = "night";
 /* Multi-frame still capture modes, chosen by the app through the scene mode; SHOT_SMART by the wrapper, see STEADY_PROP. */
 enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT, SHOT_SMART };
 static const char *const SHOT_NAME[] = { "Photo", "HDR", "Night", "Smart" };
+/*
+ * What each kind of photo of the back camera looks like, see hdr::fuse(). A normal one is natural: dark places stay darker, and
+ * a window by day may be white. HDR shows everything, from the garden in the shade to the clouds. Night is for dark places
+ * and makes them brighter. open/hold: how much the exposure of dark and of bright areas is evened out; exposure: of the
+ * whole picture; lift: of the last dark spots, see hdr::nightToneMap().
+ */
+static const struct { double open, hold, exposure, lift; } LOOK[] = {
+    { 0.15, 0.5, 0.92, 0.8 }, { 0.5, 1.0, 0.92, 0.7 }, { 0.4, 0.8, 1.25, 1.6 }, { 0.15, 0.5, 0.92, 0.8 },
+};
+/* With a high sensitivity noise is all there is in the darkest areas: at ISO OPEN_NONE they are opened by OPEN_LEAST of that. */
+#define OPEN_ALL 200.0
+#define OPEN_NONE 1000.0
+#define OPEN_LEAST 0.2
 static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 
 /*
@@ -236,6 +249,8 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
  */
 #define SERIES_DEEP_PROP "camera.series.deep"
 #define DARK_SHARE 0.6
+/* The darkest picture has less than that share of the dark one's brightness. */
+#define DEEPEST_SHARE 0.8
 #define HDR_CHROMA_RADIUS 4
 #define SMART_CHROMA_RADIUS 4
 #define NR_CHROMA_SIGMA 12.0
@@ -1397,6 +1412,11 @@ static void shot_worker()
             dark = std::move(deepest);
             deepest = hdr::Frame();
         }
+        /* Now and then the exposure for the first picture comes too late, and it is a normal one. */
+        if (deepest.width > 0 && dark.width > 0 && hdr::brightness(deepest) > DEEPEST_SHARE * hdr::brightness(dark)) {
+            ALOGI("the darkest picture isn't dark, left out");
+            deepest = hdr::Frame();
+        }
         const bool deep = deepest.width > 0;
         const double clipped = used > 0 ? hdr::clippedShare(result) : 0;
         if ((clipped >= SMART_CLIPPED || bright.width > 0) && dark.width > 0 && used > first) {
@@ -1419,10 +1439,12 @@ static void shot_worker()
                 aligner.shiftOf(deepest, &deepX, &deepY);
             }
             hdr::Frame all[HDR_FRAMES] = { std::move(dark), std::move(result), std::move(bright) };
+            const double noisy = std::min(1.0, std::max(0.0, log(std::max(shot_iso(vendor), 1) / OPEN_ALL) / log(OPEN_NONE / OPEN_ALL)));
             hdr::fuse(all, count, dx, dy, &result, &info, 0, mode == SHOT_HDR ? HDR_PUNCH : PHOTO_PUNCH, BRIGHT_SHARE,
-                      deep ? &deepest : nullptr, dx[0] + deepX, dy[0] + deepY);
+                      deep ? &deepest : nullptr, dx[0] + deepX, dy[0] + deepY, LOOK[mode].open * (1 - (1 - OPEN_LEAST) * noisy),
+                      LOOK[mode].hold, LOOK[mode].exposure);
         } else if (used > 1) {
-            info.gain = hdr::balance(&result);
+            info.gain = hdr::balance(&result, LOOK[mode].exposure);
         }
         dark = hdr::Frame();
         bright = hdr::Frame();
@@ -1436,7 +1458,7 @@ static void shot_worker()
             hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
             if (camera == 0)
                 hdr::coolLamps(&result, lamp_strength(vendor));
-            hdr::nightToneMap(&result, mode == SHOT_NIGHT ? NIGHT_LIFT : mode == SHOT_HDR ? HDR_LIFT : SMART_LIFT);
+            hdr::nightToneMap(&result, LOOK[mode].lift);
             hdr::naturalSkin(&result);
         }
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms, highlights %lld ms, noise "

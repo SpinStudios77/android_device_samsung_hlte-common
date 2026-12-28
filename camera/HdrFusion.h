@@ -287,7 +287,10 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
  *         rise towards white: 1 like the camera's own curve, 0 keeps them as dark as possible; most - the
  *         largest share of the +2 EV frame in dark areas: less than 1 if the 0 EV one is itself merged from
  *         several, so that all of them help against the noise; deepest - if not null, a much darker picture than
- *         frames[0], for windows and lamps that are white in that one, too; deepX/deepY - its offsets.
+ *         frames[0], for windows and lamps that are white in that one, too; deepX/deepY - its offsets;
+ *         open/hold - every area gets its own exposure, as if somebody held back the sky and gave the ground more light:
+ *         how much the brightness of dark and of bright areas is evened out, 0 = not at all, 1 = dark ones all alike,
+ *         bright ones as much as it takes to show them; exposure - of the whole picture, 1 = the usual.
  * Returns: nothing.
  */
 struct FuseInfo {
@@ -299,14 +302,15 @@ struct FuseInfo {
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info = nullptr,
           double lift = 0,
           double punch = 0.3, double most = 1,
-          const Frame *deepest = nullptr, int deepX = 0, int deepY = 0);
+          const Frame *deepest = nullptr, int deepX = 0, int deepY = 0,
+          double open = 0, double hold = 1, double exposure = 1);
 
 /*
  * Brief: give a picture that needs no merging the overall brightness that fuse() would give it.
- * Params: img - the image, changed in place.
+ * Params: img - the image, changed in place; exposure - as for fuse().
  * Returns: how much brighter it was made, in linear light.
  */
-double balance(Frame *img);
+double balance(Frame *img, double exposure = 1);
 
 /*
  * Brief: how much of a picture is so bright that a darker one would show more.

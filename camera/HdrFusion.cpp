@@ -133,6 +133,13 @@ const double NR_LEAST = 0.2, NR_FULL = 0.92, NR_CLEAN = 0.8, NR_NOISY = 2.4;
  * there are calm places next to patches full of dots, and nothing in the picture tells those from fine texture.
  */
 const double ISO_CLEAN = 160, ISO_NOISY = 800;
+/*
+ * Up to ISO NR_NONE pictures have no noise worth a filter; from there on it fades in until ISO NR_ALL. A measurement can't tell
+ * grass from noise: it isn't believed if it finds more than NOISE_BASE plus NOISE_ISO times the sensitivity.
+ */
+/* Bright parts, above BRIGHT_FROM and all of them above BRIGHT_ALL, come from pictures with less light: as if it was BRIGHT_ISO times the sensitivity. */
+const int BRIGHT_FROM = 140, BRIGHT_ALL = 190, BRIGHT_ISO = 4;
+const double NR_NONE = 80, NR_ALL = 640, NOISE_BASE = 0.5, NOISE_ISO = 1 / 1600.0;
 /* The grain is left alone up to GRAIN_NONE levels of noise, and softened as described from GRAIN_FULL on. */
 const double GRAIN_NONE = 0.7, GRAIN_FULL = 2.2;
 /* The darkest areas are smoothed as if their noise was that share stronger. */
@@ -192,6 +199,19 @@ const double NIGHT_NR = 1.5;
  */
 const int LIGHT = 4096;
 const double KNEE = 0.2;
+/*
+ * Every area gets its own exposure (see AreaExposure), as if somebody had held back the sky and given the ground more light
+ * in a darkroom. What counts is how bright an area is altogether, in stops (doublings of the light, 0 = white): above
+ * AREA_HIGH differences between areas shrink until the brightest lie at AREA_TOP, below AREA_LOW they shrink to
+ * AREA_OPEN. Inside an area the differences stay as they are: clouds keep their shape.
+ */
+const double AREA_HIGH = -1.6, AREA_TOP = -0.55, AREA_LOW = -3.6;
+const int AREA_STEPS = 16, AREA_WHITE = 128;    /* areas are counted in 1/AREA_STEPS stops, white is AREA_WHITE */
+const int AREA_PASSES = 5;                      /* how far an area reaches, see areaLight() */
+/* Where even the darkest picture has more than this, there is nothing left to show: up to GONE_ALL it fades to white. */
+const int GONE_FROM = 234, GONE_ALL = 250;
+const double AREA_BLOWN = 0.004;                /* that share of the areas may be brighter than AREA_TOP */
+const double AREA_EDGE = 14;                    /* two places that differ by about that much are not the same area */
 const double HDR_BLOWN = 0.004;
 const double HDR_RANGE = 15.0, DEEP_RANGE = 100.0;
 const int PACK_FROM = 8 * LIGHT, PACK_OCTAVE = 8000;
@@ -847,8 +867,17 @@ template <typename T> double noiseOf(const T *plane, int w, int h, int white, do
  * Returns: 0 = clean, 1 = as much noise reduction as there is.
  */
 double noisiness(int iso, double noise) {
-    const double seen = smooth(NR_CLEAN, NR_NOISY, noise);
+    const double seen = smooth(NR_CLEAN, NR_NOISY, iso > 0 ? std::min(noise, NOISE_BASE + NOISE_ISO * iso) : noise);
     return iso > 0 ? std::max(seen, smooth(0, 1, log(iso / ISO_CLEAN) / log(ISO_NOISY / ISO_CLEAN))) : seen;
+}
+
+/*
+ * Brief: how much of the noise reduction a picture gets by its sensitivity.
+ * Params: iso - the sensitivity, 0 if not known.
+ * Returns: 0 = none, 1 = all.
+ */
+double noiseShare(int iso) {
+    return iso > 0 ? smooth(0, 1, log(iso / NR_NONE) / log(NR_ALL / NR_NONE)) : 1;
 }
 
 /*
@@ -1615,6 +1644,34 @@ int jpegIso(const uint8_t *jpeg, size_t size) {
     return 0;
 }
 
+/*
+ * Brief: bring back a part of a plane as it was.
+ * Params: before - the plane as it was, empty: nothing happens; part - how much of it, 0 to 1; bright - the same for bright
+ *         samples, see BRIGHT_FROM; now - the plane, changed in place.
+ * Returns: nothing.
+ */
+static void mixIn(const Buffer<uint8_t> &before, double part, double bright, Buffer<uint8_t> *now) {
+    if (before.size() != now->size())
+        return;
+    /* In 1/128, along a straight line from BRIGHT_FROM to BRIGHT_ALL: that way 16 samples go at once. */
+    const int least = (int)lround(128 * part), more = (int)lround(128 * (bright - part) * 64 / (BRIGHT_ALL - BRIGHT_FROM));
+    const size_t size = now->size() & ~(size_t)15;      /* the last few don't matter */
+    parallelFor((int)(size / 4096 + 1), [&](int a, int b) {
+        const size_t end = std::min(size, (size_t)b * 4096);
+        const uint8x16_t from = vdupq_n_u8(BRIGHT_FROM), range = vdupq_n_u8(BRIGHT_ALL - BRIGHT_FROM);
+        const int16x8_t base = vdupq_n_s16((int16_t)least), slope = vdupq_n_s16((int16_t)more);
+        for (size_t i = (size_t)a * 4096; i < end; i += 16) {
+            const uint8x16_t v = vld1q_u8(&(*now)[i]), was = vld1q_u8(&before[i]), over = vminq_u8(vqsubq_u8(v, from), range);
+            auto half = [&](uint8x8_t v, uint8x8_t was, uint8x8_t over) {
+                const int16x8_t much = vaddq_s16(base, vshrq_n_s16(vmulq_s16(vreinterpretq_s16_u16(vmovl_u8(over)), slope), 6));
+                const int16x8_t change = vmulq_s16(vreinterpretq_s16_u16(vsubl_u8(was, v)), much);
+                return vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(v)), vrshrq_n_s16(change, 7)));
+            };
+            vst1q_u8(&(*now)[i], vcombine_u8(half(vget_low_u8(v), vget_low_u8(was), vget_low_u8(over)), half(vget_high_u8(v), vget_high_u8(was), vget_high_u8(over))));
+        }
+    }, 64);
+}
+
 void denoiseLuma(Frame *img, double strength, int iso) {
     /*
      * Multi-scale luma noise reduction. The noise left after the ISP and the
@@ -1630,8 +1687,12 @@ void denoiseLuma(Frame *img, double strength, int iso) {
      * a watercolour of it. Nobody sees noise between leaves, but everybody sees when they are gone: where
      * textureMap() finds texture, the picture stays nearly as it was.
      */
-    if (strength <= 0 || img->width < 64 || img->height < 64)
+    const double all = noiseShare(iso), bright = iso > 0 ? noiseShare(BRIGHT_ISO * iso) : 1;
+    if (strength <= 0 || bright < 0.02 || img->width < 64 || img->height < 64)
         return;
+    Buffer<uint8_t> untouched;
+    if (all < 0.98)
+        untouched = img->y;
     /* Rows past the last multiple of 4 (e.g. 2322-line pictures) are left as they are. */
     const int w = img->width, h = img->height & ~3;
     const int lw1 = w / 2, h1 = h / 2, lw2 = lw1 / 2, h2 = h1 / 2;
@@ -1741,8 +1802,10 @@ void denoiseLuma(Frame *img, double strength, int iso) {
     for (int i = 0; i < 64; i++)
         limit.set(i, clampi((int)lround(GRAIN_RANGE * noise.at(4 * i + 2)), 1, 48));
     const int16_t share = (int16_t)(32767 * std::min(1.0, GRAIN_SHARE * strength / 1.5) * std::max(much, smooth(GRAIN_NONE, GRAIN_FULL, noise.mean)));
-    if (share < 300)
+    if (share < 300 || all < 0.1) {     /* in daylight only the sky was smoothed a little, that is enough */
+        mixIn(untouched, 1 - all, 1 - bright, &img->y);
         return;
+    }
     parallelFor(h, [&](int y0, int y1) {
         Buffer<uint8_t> pad(3 * (size_t)(w + 2));
         uint8_t *r[3] = { pad.data(), pad.data() + w + 2, pad.data() + 2 * (w + 2) };
@@ -1764,6 +1827,7 @@ void denoiseLuma(Frame *img, double strength, int iso) {
     if (h < img->height)
         memcpy(&out[(size_t)w * h], &img->y[(size_t)w * h], (size_t)(img->height - h) * w);
     img->y.swap(out);
+    mixIn(untouched, 1 - all, 1 - bright, &img->y);
 }
 
 namespace {
@@ -2106,7 +2170,7 @@ double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double ex
 
 }  // namespace
 
-double balance(Frame *img) {
+double balance(Frame *img, double exposure) {
     const int w = img->width, h = img->height, cw = w / 2;
     uint32_t hist[256] = {}, samples = 0;
     for (int y = 4; y < h; y += 8)
@@ -2119,7 +2183,7 @@ double balance(Frame *img) {
             sum += hist[i++];
         return toLight(i);
     };
-    const double gain = keyGain(below(0.5), below(1 - KEY_OVER));
+    const double gain = exposure * keyGain(below(0.5), below(1 - KEY_OVER));
     if (fabs(gain - 1) < 0.03)
         return 1;
     const Look look(gain, below(1 - HDR_BLOWN), 1);
@@ -2262,8 +2326,80 @@ void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer
 
 }  // namespace
 
+namespace {
+
+/*
+ * Brief: smooth a map of blocks inside areas of similar brightness, over a wide distance: cross-bilateral and separable, the
+ *        ranges go by the map as it was, so that nothing crosses an edge.
+ * Params: map - lw x lh blocks; passes - how often, each time it reaches further; edge - difference at which two blocks
+ *         stop sharing.
+ * Returns: the smoothed map.
+ */
+Buffer<uint8_t> areaLight(const Buffer<uint8_t> &map, int lw, int lh, int passes, double edge) {
+    const int r = 7, taps = 2 * r + 1;
+    const NearTable near(r / 2.0, edge, r);
+    Buffer<uint8_t> base(map), tmp(map.size());
+    for (int pass = 0; pass < 2 * passes; pass++) {
+        const bool cols = pass & 1;
+        const Buffer<uint8_t> &src = cols ? tmp : base;
+        Buffer<uint8_t> &dst = cols ? base : tmp;
+        parallelFor(lh, [&](int y0, int y1) {
+            const int n = lw + 2 * r;
+            Buffer<uint8_t> pad(2 * (size_t)n);
+            const uint8_t *g[2 * 7 + 1], *s[2 * 7 + 1];
+            for (int y = y0; y < y1; y++) {
+                if (!cols) {
+                    padRow(&map[(size_t)y * lw], lw, r, pad.data());
+                    padRow(&src[(size_t)y * lw], lw, r, pad.data() + n);
+                }
+                for (int k = 0; k < taps; k++) {
+                    const size_t row = (size_t)clampi(y + k - r, 0, lh - 1) * lw;
+                    g[k] = cols ? &map[row] : pad.data() + k;
+                    s[k] = cols ? &src[row] : pad.data() + n + k;
+                }
+                bilateralNear(g, s, near, r, lw, &dst[(size_t)y * lw]);
+            }
+        });
+    }
+    return base;
+}
+
+/* The exposure each area gets, by its brightness; see AREA_HIGH. */
+class AreaExposure {
+  public:
+    static const int ONE = 4096;    /* factor() for "as it is" */
+
+    /*
+     * Brief: work out the factors.
+     * Params: gain - how much brighter the whole picture gets afterwards; brightest - the light of the brightest areas, before
+     *         that; open - how much the differences between dark areas shrink, 0 = not, 1 = they all become the same; hold -
+     *         the same for bright areas: 1 = all that is needed, less leaves a part to the curve.
+     */
+    AreaExposure(double gain, double brightest, double open, double hold) {
+        const double top = log2(std::max(brightest * gain, 1e-3));
+        const double share = top > AREA_TOP ? 1 - hold * (1 - (AREA_TOP - AREA_HIGH) / (top - AREA_HIGH)) : 1;
+        for (int i = 0; i < 256; i++) {
+            const double s = (i - AREA_WHITE) / (double)AREA_STEPS + log2(gain);
+            /* a bend instead of a corner, half a stop wide on each side */
+            const double over = soft(s - AREA_HIGH), under = soft(AREA_LOW - s);
+            mFactor[i] = (uint16_t)std::min(65535.0, ONE * exp2(-(1 - share) * over + open * under) + 0.5);
+        }
+    }
+
+    /* Brief: the factor for the light of an area. Params: area - its brightness as in areaCode(). Returns: ONE = as it is. */
+    int factor(int area) const { return mFactor[area]; }
+
+  private:
+    /* Brief: 0 below 0, x above, with a round corner. Params: x - stops. Returns: that. */
+    static double soft(double x) { return x <= -0.5 ? 0 : x >= 0.5 ? x : (x + 0.5) * (x + 0.5) / 2; }
+
+    uint16_t mFactor[256];
+};
+
+}  // namespace
+
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift, double punch, double most,
-          const Frame *deepest, int deepX, int deepY) {
+          const Frame *deepest, int deepX, int deepY, double open, double hold, double exposure) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
     out->width = w;
@@ -2457,22 +2593,60 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         wmap[2][j] = std::min(share(d, a, b), (uint8_t)lround(255 * most));
     }
 
-    /* How bright the scene is: from the reference where it isn't clipped, above that from the dark frame. */
+    /* The light at a place, packed: from the reference where it isn't clipped, above that from the dark frames. */
+    auto lightAt = [&](int x, int y) {
+        const int v = frames[1].y[(size_t)y * w + x];
+        int e = light[1][v];
+        if (v >= 225) {
+            const int d = frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)];
+            e = std::max(e, (int)light[0][d]);
+            if (deepest && d >= DEEP_TO)
+                e = std::max(e, (int)light[3][deepest->y[(size_t)clampi(y + deepY, 0, h - 1) * w + clampi(x + deepX, 0, w - 1)]]);
+        }
+        return e;
+    };
+    /* Packed light as 1/AREA_STEPS stops, in steps of 8. */
+    Buffer<uint8_t> areaCode(65536 >> 3);
+    for (size_t i = 0; i < areaCode.size(); i++)
+        areaCode[i] = (uint8_t)clampi((int)lround(AREA_WHITE + AREA_STEPS * log2(std::max(unpack(8.0 * i + 3), 1e-4))), 0, 255);
+    /* How bright each block is, and each area. */
+    Buffer<uint8_t> blocks(ln);
+    parallelFor(lh, [&](int y0, int y1) {
+        for (int by = y0; by < y1; by++)
+            for (int bx = 0; bx < lw; bx++) {
+                int sum = 0;
+                for (int k = 0; k < 8; k++)
+                    sum += areaCode[lightAt(std::min(bx * LOW + 1 + 2 * (k & 3), w - 1), std::min(by * LOW + 2 + 4 * (k >> 2) - (k & 1), h - 1)) >> 3];
+                blocks[(size_t)by * lw + bx] = (uint8_t)((sum + 4) >> 3);
+            }
+    }, 32);
+    const Buffer<uint8_t> areas = areaLight(blocks, lw, lh, AREA_PASSES, AREA_EDGE);
+    /* The light that a share of a map stays below. */
+    auto areaBelow = [&](const Buffer<uint8_t> &map, double share) {
+        uint32_t count[256] = {}, sum = 0;
+        for (size_t j = 0; j < ln; j++)
+            count[map[j]]++;
+        int i = 0;
+        while (i < 255 && sum + count[i] < share * ln)
+            sum += count[i++];
+        return exp2((i - AREA_WHITE) / (double)AREA_STEPS);
+    };
+    /* The sky is taken care of area by area, so only what is usual counts for the whole picture. */
+    const double gain = exposure * keyGain(areaBelow(blocks, 0.5), 0);
+    const AreaExposure areaGain(gain, areaBelow(areas, 1 - AREA_BLOWN), open, hold);
+
+    /* How bright the picture is then. */
     const int step = 16;
     std::vector<uint32_t> hist(65536 / step, 0);
+    std::vector<int> wide(65536 >> 5);  /* unpack() of every 32nd number, in LIGHT steps */
+    for (size_t i = 0; i < wide.size(); i++)
+        wide[i] = (int)lround(LIGHT * unpack(32.0 * i + 16));
     uint32_t samples = 0, over = 0;
     for (int y = 4; y < h; y += 8)
         for (int x = 4; x < w; x += 8, samples++) {
-            const int v = frames[1].y[(size_t)y * w + x];
-            int e = light[1][v];
-            if (v >= 225) {
-                const int d = frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)];
-                e = std::max(e, (int)light[0][d]);
-                if (deepest && d >= DEEP_TO)
-                    e = std::max(e, (int)light[3][deepest->y[(size_t)clampi(y + deepY, 0, h - 1) * w + clampi(x + deepX, 0, w - 1)]]);
-            }
+            const int e = lightAt(x, y);
             over += e > LIGHT;
-            hist[e / step]++;
+            hist[std::min<int64_t>((int64_t)(e <= PACK_FROM ? e : wide[e >> 5]) * areaGain.factor(areas[(size_t)(y / LOW) * lw + x / LOW]) >> 12, PACK_FROM) / step]++;
         }
     /* The light that a share of the picture stays below. */
     auto below = [&](double share) {
@@ -2491,7 +2665,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         const size_t i = std::min((size_t)p, hist.size() - 1);
         return (sums[i] + hist[i] * (p - i)) / std::max(1u, samples);
     };
-    const double gain = keyGain(below(0.5), below(1 - KEY_OVER)), brightest = below(1 - HDR_BLOWN);
+    const double brightest = below(1 - HDR_BLOWN);
     const Look look = deepest ? Look(gain, brightest, punch, DEEP_RANGE, crowd) : Look(gain, brightest, punch);
     if (info) {
         info->range = brightest;
@@ -2500,7 +2674,8 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     }
 
     /* The finished values for all light, and what the camera alone makes of it. */
-    const int emax = std::max({ (int)light[0][255], (int)light[2][255], (int)light[3][255], LIGHT });
+    const int white = std::min(PACK_FROM, (int)lround(LIGHT * std::max(1.0 / gain, brightest)));     /* what the curve makes white */
+    const int emax = PACK_FROM;     /* after its area's exposure, no light is stronger than that */
     Buffer<uint8_t> tone((size_t)emax + 1), plain((size_t)LIGHT + 1);
     parallelFor(emax + 1, [&](int first, int last) {
         for (int e = first; e < last; e++)
@@ -2508,9 +2683,6 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     }, 1024);
     for (int e = 0; e <= LIGHT; e++)
         plain[e] = (uint8_t)lround(toValue((double)e / LIGHT));
-    std::vector<int> wide(65536 >> 5);  /* unpack() of every 32nd number, in LIGHT steps */
-    for (size_t i = 0; i < wide.size(); i++)
-        wide[i] = (int)lround(LIGHT * unpack(32.0 * i + 16));
     /* For each finished value the light the camera would need for it, and how much the colours turn pale, of 256. */
     int needed[256], palest[256];
     /* 2^20 / v, dividing takes long. */
@@ -2528,6 +2700,9 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
      * bilinear distance and by how close its luma is to these pixels' own
      * reference luma. At an edge, pixels follow the blocks on their own side.
      */
+    uint8_t areaRange[256];  /* the same for the areas, by their light */
+    for (int d = 0; d < 256; d++)
+        areaRange[d] = (uint8_t)lround(250 * exp(-0.5 * d * d / (AREA_EDGE * AREA_EDGE)));
     uint8_t range[256];  /* how much a block counts by its luma: a Gaussian, 0..255 */
     for (int d = 0; d < 256; d++)
         range[d] = (uint8_t)lround(255 * exp(-0.5 * d * d / (RANGE_SIGMA * RANGE_SIGMA)));
@@ -2536,14 +2711,16 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
          * Per chroma sample of a row: the four nearest blocks' luma, their weights of the -2 EV and
          * their weights of the +2 EV frame.
          */
-        Buffer<uint8_t> nodes(12 * (size_t)cw), moved(2 * 6 * (size_t)cw), means(4 * (size_t)cw);
+        Buffer<uint8_t> nodes(20 * (size_t)cw), moved(2 * 6 * (size_t)cw), means(4 * (size_t)cw);
         Buffer<uint8_t> under(deepest ? 3 * (size_t)w : 0);     /* the much darker picture's rows, like row[] */
         Buffer<uint16_t> dark(deepest ? 3 * (size_t)cw : 0);    /* red, green and blue of both dark pictures together */
         Buffer<uint16_t> levels(8 * 2 * (size_t)cw), parts(2 * (size_t)cw);
         uint16_t *wd = parts.data(), *wb = wd + cw;
-        uint8_t *node[12], *row[6], *mean[4];
+        uint8_t *node[20], *row[6], *mean[4];
+        Buffer<uint16_t> given(cw);     /* the exposure of each 2x2 pixels */
+        Buffer<uint16_t> gone(cw);      /* how much of them is clipped in every picture, 0..256 */
         uint16_t *level[8];
-        for (int k = 0; k < 12; k++)
+        for (int k = 0; k < 20; k++)
             node[k] = nodes.data() + (size_t)k * cw;
         for (int k = 0; k < 6; k++)
             row[k] = moved.data() + (size_t)k * w;  /* a luma row, or the two chroma rows of a frame */
@@ -2560,6 +2737,8 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     const Buffer<uint8_t> &map = k < 2 ? guide : wmap[k < 4 ? 0 : 2];
                     spreadRow(&map[(size_t)(k & 1 ? by1 : by0) * lw], lw, node[2 * k], node[2 * k + 1], cw);
                 }
+                for (int k = 0; k < 4; k++)
+                    spreadRow(&(k < 2 ? blocks : areas)[(size_t)(k & 1 ? by1 : by0) * lw], lw, node[12 + 2 * k], node[13 + 2 * k], cw);
             }
             /* The frames' rows, moved into place, with their luma on the common scale. */
             Exposure ex[3];
@@ -2657,6 +2836,72 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     }
                 }
             }
+            /*
+             * The exposure of the area: that of the four nearest blocks, each counted by its distance and by how close its own
+             * brightness is to these pixels', so that a roof doesn't get the exposure of the sky behind it.
+             */
+            {
+                const uint8_t *const last = deepest ? under.data() : nullptr;
+                for (int x = 0; x < cw; x++) {
+                    int peak = mean[0][x];
+                    if (peak > 180) {
+                        const Rgb c = last ? toRgb((last[2 * x] + last[2 * x + 1] + last[w + 2 * x] + last[w + 2 * x + 1] + 2) >> 2, last[2 * w + x], last[2 * w + cw + x])
+                                           : toRgb(peak, cu[0][x], cv[0][x]);
+                        /* A second colour, not the strongest: a red lamp is not white. */
+                        peak = std::max(std::min(c.r, c.g), std::min(std::max(c.r, c.g), c.b));
+                        peak = (peak + std::max(std::max(c.r, c.g), c.b) + 1) >> 1;
+                    }
+                    gone[x] = (uint16_t)clampi((peak - GONE_FROM) * 256 / (GONE_ALL - GONE_FROM), 0, 256);
+                }
+                const Distance far(cy);
+                uint16_t *p0 = level[6], *p1 = level[7];
+                const int dist = cy & 3;
+                static const int DOWN[4] = { 160, 224, 32, 96 };    /* way from one block to the next, of 256, see Distance */
+                for (int x = 0; x < cw; x++) {
+                    if ((x & 3) == 2 && x + 4 <= cw) {
+                        /* Four of them lie between the same blocks. Mostly those are parts of one area, 6 % apart at most. */
+                        const int f0 = areaGain.factor(node[16][x]), f1 = areaGain.factor(node[17][x]), f2 = areaGain.factor(node[18][x]), f3 = areaGain.factor(node[19][x]);
+                        const int low = std::min(std::min(f0, f1), std::min(f2, f3)), high = std::max(std::max(f0, f1), std::max(f2, f3));
+                        if ((high - low) * 16 < high && !(gone[x] | gone[x + 1] | gone[x + 2] | gone[x + 3])) {
+                            const int left = f0 + ((f2 - f0) * DOWN[dist] >> 8), right = f1 + ((f3 - f1) * DOWN[dist] >> 8);
+                            uint16_t f[4];
+                            for (int k = 0; k < 4; k++)
+                                f[k] = given[x + k] = (uint16_t)(left + (((right - left) * (32 + 64 * k)) >> 8));
+                            const uint16x4_t g = vld1_u16(f);
+                            const uint16x4x2_t twice = vzip_u16(g, g);
+                            const uint16x8_t most = vdupq_n_u16(PACK_FROM);
+                            for (uint16_t *p : { p0 + 2 * x, p1 + 2 * x }) {
+                                uint16x8_t e = vld1q_u16(p);
+                                const uint16x4_t top = vpmax_u16(vget_low_u16(e), vget_high_u16(e)), over = vpmax_u16(top, top);
+                                if (std::max(vget_lane_u16(over, 0), vget_lane_u16(over, 1)) > PACK_FROM) {
+                                    /* very bright: the packed numbers first, they may need more than 16 bits */
+                                    for (int k = 0; k < 8; k++)
+                                        p[k] = (uint16_t)std::min<int64_t>((int64_t)(p[k] <= PACK_FROM ? p[k] : wide[p[k] >> 5]) * f[k >> 1] >> 12, PACK_FROM);
+                                    continue;
+                                }
+                                e = vcombine_u16(vqshrn_n_u32(vmull_u16(vget_low_u16(e), twice.val[0]), 12), vqshrn_n_u32(vmull_u16(vget_high_u16(e), twice.val[1]), 12));
+                                vst1q_u16(p, vminq_u16(e, most));
+                            }
+                            x += 3;
+                            continue;
+                        }
+                    }
+                    const int own = (areaCode[p0[2 * x] >> 3] + areaCode[p0[2 * x + 1] >> 3] + areaCode[p1[2 * x] >> 3] + areaCode[p1[2 * x + 1] >> 3] + 2) >> 2;
+                    int sum = 0, weight = 0;
+                    for (int k = 0; k < 4; k++) {
+                        const int count = far.w[k][x & 3] * (1 + areaRange[abs(node[12 + k][x] - own)]);
+                        sum += count * areaGain.factor(node[16 + k][x]) >> 4;
+                        weight += count;
+                    }
+                    const int f = (int)(((int64_t)sum << 4) / std::max(weight, 1));
+                    given[x] = (uint16_t)f;
+                    for (uint16_t *p : { p0 + 2 * x, p0 + 2 * x + 1, p1 + 2 * x, p1 + 2 * x + 1 }) {
+                        const int e = *p <= PACK_FROM ? *p : wide[*p >> 5];
+                        const int q = (int)std::min<int64_t>((int64_t)e * f >> 12, PACK_FROM);
+                        *p = (uint16_t)(q + ((std::max(q, white) - q) * gone[x] >> 8));
+                    }
+                }
+            }
             /* the highlight curve */
             uint8_t *o0 = &out->y[(size_t)(2 * cy) * w], *o1 = o0 + w;
             for (int x = 0; x < w; x++) {
@@ -2700,6 +2945,9 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 if (std::max(std::max(e[0], e[1]), e[2]) > PACK_FROM)
                     for (int &q : t)
                         q = wide[q >> 5];
+                const float area = given[x] * (1 / 4096.0f);
+                for (int q = 0; q < 3; q++)
+                    e[q] = t[q] = std::min((int)(t[q] * area), PACK_FROM);
                 const int y = mean[3][x], own = std::max((77 * t[0] + 150 * t[1] + 29 * t[2]) >> 8, 8);
                 const float same = (float)needed[y] / own;  /* the exposure it would take */
                 int su = 0, sv = 0;  /* colours as shares of the brightness, in 1/4096 */
@@ -2710,6 +2958,10 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     const int g = std::max((77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8, 8), count = way ? palest[y] : 256 - palest[y];
                     su += ((c[2] - g) * part[g] >> 8) * count;
                     sv += ((c[0] - g) * part[g] >> 8) * count;
+                }
+                if (gone[x]) {
+                    su = su / 256 * (256 - gone[x]);
+                    sv = sv / 256 * (256 - gone[x]);
                 }
                 ou[x] = (uint8_t)clampi(128 + ((((su >> 8) * y >> 4) * 144 + 32768) >> 16), 0, 255);
                 ov[x] = (uint8_t)clampi(128 + ((((sv >> 8) * y >> 4) * 183 + 32768) >> 16), 0, 255);
