@@ -785,9 +785,9 @@ static char *camera_fixup_getparams(int id, const char *settings)
         if (gShotMode[id] != SHOT_NORMAL) {
             params.set(CameraParameters::KEY_SCENE_MODE,
                        gShotMode[id] == SHOT_HDR ? SCENE_MODE_HDR : SCENE_MODE_NIGHT);
-            /* The HAL switches to yuv422sp for the burst; the app still gets a JPEG. */
-            params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
         }
+        /* The HAL switches to yuv422sp for a series of pictures; the app still gets a JPEG. */
+        params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
         if (id == 0 && !gAppScene.empty())
             params.set(CameraParameters::KEY_SCENE_MODE, gAppScene.c_str());
         /* The app's flash mode, see send_parameters(). */
@@ -1006,6 +1006,14 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     if (id == 0)
         gAppParams = settings;
     setup_video(params, id, isVideo, VENDOR_CALL(device, msg_type_enabled, CAMERA_MSG_PREVIEW_FRAME) != 0);
+
+    /*
+     * The HAL changes to the format of a series and back by itself. If the settings still name the series' format when
+     * there is none, it corrects that every time and starts the preview again with each setting: videos got gaps, and
+     * with the stabilizer the new start came in the wrong size, so that every picture of the video was scrambled.
+     */
+    if (id < 2)
+        params.setPictureFormat(CameraParameters::PIXEL_FORMAT_JPEG);
 
     /*
      * The "hdr" and "night" scene modes are the wrapper's: the HAL gets "auto"
