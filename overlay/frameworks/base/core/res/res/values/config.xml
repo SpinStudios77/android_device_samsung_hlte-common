@@ -99,6 +99,9 @@
 
     <!-- Screen brightness when dozing. -->
     <integer name="config_screenBrightnessDoze">17</integer>
+    <!-- The same (17 of 255) as Android 16 reads it. Without it the default 0 wins and the always-on
+         display and the short look after a lift are at the darkest level. -->
+    <item name="config_screenBrightnessDozeFloat" format="float" type="dimen">0.063</item>
 
     <!-- Dream of notifications -->
     <string name="config_dozeComponent">com.android.systemui/com.android.systemui.doze.DozeService</string>
