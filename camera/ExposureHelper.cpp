@@ -14,6 +14,8 @@
  *
  * It also keeps photos in the dark usable. The library goes up to ISO 5000, where the camera chip's own noise reduction gives
  * up and nothing but colored dots is left. Now exposures get longer first (1/17 s), and then the picture stays a little darker.
+ *
+ * And it makes the dark pictures of an HDR photo much darker if something is blown out, like a window by day.
  */
 #define LOG_TAG "ExposureHelper"
 
@@ -119,6 +121,14 @@ const float GAIN_GROWS = 2.0f;
 const int SHORT = 1256, LONGER_FROM = 2240, LONGER_UNTIL = 2016, SURE = 5;
 /* The bright picture of a series gets four times the light, but is exposed for 1/8 s at most, both in 1/256 powers of two. */
 const int TWO_STOPS = 512, SERIES_LONGEST = 768;
+/*
+ * HDR photos: a field counts as blown out from BLOWN on (of 4093). If that many are, the first picture of the series gets DEEPEST
+ * less light than the normal one and the second half of that, but no less than what a bright cloud by day needs
+ * (DAYLIGHT, the gain minus the time). Only the time changes: the sensor sometimes takes over a new gain one picture
+ * too early, and the second one was then as bright as a normal one.
+ */
+const char DEEP_PROP[] = "camera.series.deep";  /* "1": the next series is for HDR; set by CameraWrapper.cpp */
+const int BLOWN = 3950, BLOWN_LEAST = 2, DEEPEST = 1536, DAYLIGHT = -1300;
 /* Places of the exposure time and the gain in what TsAeResource_GetValue() returns, in bytes. */
 const int TIME_AT = 0x1c, GAIN_AT = 0x1e;
 
@@ -350,6 +360,8 @@ extern "C" __attribute__((visibility("default"))) int TsAE_AntiShake_set(int on,
  * Brief: the camera program asks for the exposures of a series of three pictures: a dark one, a normal one and a bright one.
  * In dim light Samsung's bright one has more gain, up to ISO 5600, and the pictures that follow keep that gain although they
  * should be normal ones. So it only gets a longer exposure here, as far as that goes.
+ * For HDR photos with something blown out, the first two become much darker than Samsung's dark one, see DEEPEST. The normal
+ * picture comes three times later in the series anyway.
  * Params: set - gets three times what, gain and time, 16 bits each; b/c/d - whatever else the camera program passes.
  * Returns: whatever Samsung's function returns.
  */
@@ -361,6 +373,21 @@ extern "C" __attribute__((visibility("default"))) int TsAe_HDR_Params(int set, i
     if (brightGain != normalGain) {
         brightGain = (int16_t)normalGain;
         brightTime = (int16_t)std::min(normalTime, std::max(normalTime - TWO_STOPS, SERIES_LONGEST));
+    }
+
+    char deep[PROP_VALUE_MAX] = "";
+    if (!any || __system_property_get(DEEP_PROP, deep) <= 0 || deep[0] != '1')
+        return result;
+    int blown = 0;
+    for (const uint16_t field : seen)
+        blown += field >= BLOWN;
+    /* Light in 1/256 powers of two. If there is hardly room for two dark pictures, Samsung's one is enough. */
+    const int less = std::min(DEEPEST, normalGain - normalTime - DAYLIGHT);
+    if (blown < BLOWN_LEAST || less < 2 * TWO_STOPS)
+        return result;
+    for (int i = 0; i < 2; i++) {
+        v[3 * i + 1] = (int16_t)normalGain;
+        v[3 * i + 2] = (int16_t)(normalTime + (i ? less / 2 : less));
     }
     return result;
 }

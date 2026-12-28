@@ -186,12 +186,24 @@ const double NIGHT_NR = 1.5;
  * Highlights: up to KNEE (as light, 1 = white) everything looks as the camera would show it. From there on each
  * doubling of the light gets its share of what is left up to white, which is reached at the
  * brightness that all but HDR_BLOWN of the picture stay below (small lamps may be plain white), at most
- * HDR_RANGE times the 0 EV frame's white.
+ * HDR_RANGE times the 0 EV frame's white, DEEP_RANGE times with a much darker picture.
+ *
+ * 16 bits have to hold all of it: from PACK_FROM on the numbers grow by PACK_OCTAVE for each doubling, see pack().
  */
 const int LIGHT = 4096;
 const double KNEE = 0.2;
 const double HDR_BLOWN = 0.004;
-const double HDR_RANGE = 15.0;
+const double HDR_RANGE = 15.0, DEEP_RANGE = 100.0;
+const int PACK_FROM = 8 * LIGHT, PACK_OCTAVE = 8000;
+/*
+ * With a much darker picture there is often nothing between a room and what is outside. So the highlights are cut into
+ * steps of 1 / CURVE_STEPS doublings: CURVE_EVEN of the levels is spread evenly over them, the rest by how much
+ * of the picture they have. No step gets steeper than the camera's own curve.
+ */
+const int CURVE_STEPS = 4;
+const double CURVE_EVEN = 0.35;
+/* Where the brightest colour of the dark picture gets from DEEP_FROM to DEEP_TO, the much darker one takes over. */
+const int DEEP_FROM = 205, DEEP_TO = 243;
 /*
  * Very bright colours turn pale in the camera, because red, green and blue go through its curve one by one.
  * Here they do so by this share at least, and more and more from this output luma on.
@@ -216,6 +228,8 @@ const double GAIN_MAX = 2.0;
 const int RESP_REF_MAX = 246;
 const double RESP_REF_TRUST = 215;
 const uint32_t RESP_MIN_SAMPLES = 64;
+/* The normal picture has at most that many times the light of a dark one. */
+const double FACTOR_MOST = 130;
 const double NIGHT_MAX_GAIN = 3.0;
 const double NIGHT_CHROMA_MAX = 1.4;
 const int NIGHT_BASE_PASSES = 6;
@@ -1899,6 +1913,25 @@ double toLight(double value) {
     return (i + (step > 0 ? (value - CAMERA_CURVE[i]) / step : 0)) / 64;
 }
 
+/*
+ * Brief: light as a 16-bit number, see PACK_FROM.
+ * Params: light - 1 is the 0 EV frame's white.
+ * Returns: the number, light * LIGHT up to PACK_FROM.
+ */
+inline uint16_t pack(double light) {
+    const double e = std::max(0.0, light * LIGHT);
+    return (uint16_t)std::min(65535.0, (e <= PACK_FROM ? e : PACK_FROM + PACK_OCTAVE * log2(e / PACK_FROM)) + 0.5);
+}
+
+/*
+ * Brief: the way back.
+ * Params: e - a number from pack().
+ * Returns: the light.
+ */
+inline double unpack(double e) {
+    return e <= PACK_FROM ? e / LIGHT : (double)PACK_FROM / LIGHT * exp2((e - PACK_FROM) / PACK_OCTAVE);
+}
+
 /* The way from light to the finished picture, for one picture. */
 class Look {
   public:
@@ -1906,14 +1939,50 @@ class Look {
      * Brief: set up the curve.
      * Params: gain - how much brighter the whole picture gets, as a factor for light; brightest - the
      *         light of the picture's bright end, before that; punch - 1 to go on from the knee as steeply
-     *         as the camera's curve, which makes everything bright nearly white; less keeps it darker.
+     *         as the camera's curve, which makes everything bright nearly white; less keeps it darker; range - the
+     *         most that brightest may be, after the gain; crowd - if not null, tells the share of the picture that is darker
+     *         than some light before the gain: the curve then follows the content, see CURVE_STEPS.
      */
-    Look(double gain, double brightest, double punch)
-        : mGain(gain), mReach(std::min(HDR_RANGE, gain * brightest)), mBase(toValue(KNEE)) {
+    Look(double gain, double brightest, double punch, double range = HDR_RANGE, const std::function<double(double)> &crowd = nullptr)
+        : mGain(gain), mReach(std::min(range, gain * brightest)), mBase(toValue(KNEE)) {
         /* Continue with the slope the camera's curve has at the knee, in levels per doubling of the light. */
         const double slope = (toValue(KNEE * 1.3) - toValue(KNEE / 1.3)) / (2 * log2(1.3));
         mStops = log2(std::max(mReach, 1.0) / KNEE);
         mBend = punch * std::max(0.0, slope * mStops / (255 - mBase) - 1);
+        if (!crowd || mReach < 1.03)
+            return;
+        const int steps = std::max(1, (int)ceil(mStops * CURVE_STEPS));
+        const double most = slope * mStops / steps / (255 - mBase);  /* share of the levels a step may have */
+        std::vector<double> part(steps);
+        double all = 0;
+        for (int i = 0; i < steps; i++) {
+            part[i] = crowd(KNEE / gain * exp2((i + 1) * mStops / steps)) - crowd(KNEE / gain * exp2(i * mStops / steps));
+            part[i] = sqrt(std::max(0.0, part[i]));  /* a white wall must not get everything */
+            all += part[i];
+        }
+        for (double &p : part)
+            p = CURVE_EVEN / steps + (1 - CURVE_EVEN) * (all > 0 ? p / all : 1.0 / steps);
+        /* What is over the limit goes to the others. */
+        for (int round = 0; round < 8; round++) {
+            double over = 0, room = 0;
+            for (double p : part) {
+                over += std::max(0.0, p - most);
+                room += p < most ? p : 0;
+            }
+            if (over < 1e-4 || room <= 0)
+                break;
+            for (double &p : part)
+                p = p >= most ? most : p * (1 + over / room);
+        }
+        mCurve.push_back(0);
+        for (double p : part)
+            mCurve.push_back(mCurve.back() + p);
+        /* Without jumps from step to step. */
+        for (int round = 0; round < 2; round++) {
+            const std::vector<double> c(mCurve);
+            for (int i = 1; i < steps; i++)
+                mCurve[i] = (c[i - 1] + 2 * c[i] + c[i + 1]) / 4;
+        }
     }
 
     /*
@@ -1926,11 +1995,17 @@ class Look {
         if (light <= KNEE || mReach < 1.03)
             return toValue(light);
         const double t = std::min(1.0, log2(light / KNEE) / mStops);
+        if (!mCurve.empty()) {
+            const double p = t * (mCurve.size() - 1);
+            const int i = std::min((int)p, (int)mCurve.size() - 2);
+            return mBase + (255 - mBase) * std::min(1.0, mCurve[i] + (mCurve[i + 1] - mCurve[i]) * (p - i));
+        }
         return mBase + (255 - mBase) * (1 + mBend) * t / (1 + mBend * t);
     }
 
   private:
     double mGain, mReach, mBase, mStops, mBend;
+    std::vector<double> mCurve;     /* share of the levels reached after each step, or empty */
 };
 
 /*
@@ -1960,10 +2035,12 @@ double keyGain(double middle, double crowd) {
  *        each of them is a sample.
  * Params: f - the frame; fdx/fdy - its shift (from align); ref - the reference, not shifted; expo - the
  *         factor if nothing can be measured; light - receives the reference's light for the frame's 256
- *         values, in LIGHT steps.
+ *         values, see pack(); base/baseOffset - if the reference isn't the picture whose light counts: its own factor and offset;
+ *         shift - if not null, receives the offset.
  * Returns: the factor.
  */
-double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double expo, uint16_t *light) {
+double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double expo, uint16_t *light, double base = 1, double baseOffset = 0,
+                   double *shift = nullptr) {
     const int w = ref.width, h = ref.height, cw = w / 2, ch = h / 2;
     std::vector<uint32_t> hist(256 * 256, 0);
     for (int y = 16; y < h - 16; y += 6)
@@ -2013,14 +2090,17 @@ double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double ex
             offset = std::min(0.1, std::max(-0.03, offset));
             factor = (sxy - offset * sx) / sxx;
         }
-        if (factor < expo / 4 || factor > expo * 4) {
+        /* A dark picture may be anything from Samsung's to one for a window by day, see FACTOR_MOST. */
+        if (expo > 1 ? factor < 1.2 || factor > FACTOR_MOST : factor < expo / 4 || factor > expo * 4) {
             factor = expo;
             offset = 0;
         }
     }
     for (int v = 0; v < 256; v++)
-        light[v] = (uint16_t)std::min(65535.0, std::max(0.0, LIGHT * (factor * toLight(v) + offset)) + 0.5);
+        light[v] = pack(base * (factor * toLight(v) + offset) + baseOffset);
     light[0] = 0;
+    if (shift)
+        *shift = offset;
     return factor;
 }
 
@@ -2063,6 +2143,15 @@ double balance(Frame *img) {
         }
     });
     return gain;
+}
+
+double brightness(const Frame &img) {
+    uint64_t sum = 0;
+    size_t all = 0;
+    for (int y = 4; y < img.height; y += 8)
+        for (int x = 4; x < img.width; x += 8, all++)
+            sum += img.y[(size_t)y * img.width + x];
+    return all ? (double)sum / all : 0;
 }
 
 double clippedShare(const Frame &img) {
@@ -2173,7 +2262,8 @@ void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer
 
 }  // namespace
 
-void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift, double punch, double most) {
+void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift, double punch, double most,
+          const Frame *deepest, int deepX, int deepY) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
     out->width = w;
@@ -2216,11 +2306,22 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     blockLuma(frames[1].y.data(), w, h, &guide);
 
     /* One scale: the light of each frame's values, as the reference would have it. */
-    uint16_t light[3][256] = {};
+    uint16_t light[4][256] = {};
+    double darkFactor = 1, darkOffset = 0;
     parallelFor(lit ? 2 : 1, [&](int first, int last) {
-        for (int i = first; i < last; i++)
-            fitExposure(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : lit ? 4.0 : 8.0, light[2 * i]);
+        for (int i = first; i < last; i++) {
+            double offset = 0;
+            const double factor = fitExposure(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : lit && !deepest ? 4.0 : 8.0,
+                                              light[2 * i], 1, 0, &offset);
+            if (i == 0) {
+                darkFactor = factor;
+                darkOffset = offset;
+            }
+        }
     }, 1);
+    /* The much darker picture has nothing in common with the normal one but white, so it is compared with the dark one. */
+    if (deepest)
+        fitExposure(*deepest, deepX - dx[0], deepY - dy[0], frames[0], 8.0, light[3], darkFactor, darkOffset);
     for (int v = 0; v < 256; v++)
         light[1][v] = (uint16_t)lround(LIGHT * toLight(v));
 
@@ -2364,8 +2465,12 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         for (int x = 4; x < w; x += 8, samples++) {
             const int v = frames[1].y[(size_t)y * w + x];
             int e = light[1][v];
-            if (v >= 225)
-                e = std::max(e, (int)light[0][frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)]]);
+            if (v >= 225) {
+                const int d = frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)];
+                e = std::max(e, (int)light[0][d]);
+                if (deepest && d >= DEEP_TO)
+                    e = std::max(e, (int)light[3][deepest->y[(size_t)clampi(y + deepY, 0, h - 1) * w + clampi(x + deepX, 0, w - 1)]]);
+            }
             over += e > LIGHT;
             hist[e / step]++;
         }
@@ -2375,10 +2480,19 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         size_t i = 0;
         while (i + 1 < hist.size() && sum + hist[i] < share * samples)
             sum += hist[i++];
-        return (i + 0.5) * step / LIGHT;
+        return unpack((i + 0.5) * step);
+    };
+    /* The share of the picture that is darker than some light. */
+    std::vector<uint32_t> sums(hist.size() + 1, 0);
+    for (size_t i = 0; i < hist.size(); i++)
+        sums[i + 1] = sums[i] + hist[i];
+    auto crowd = [&](double value) {
+        const double p = std::min((double)hist.size(), pack(value) / (double)step);
+        const size_t i = std::min((size_t)p, hist.size() - 1);
+        return (sums[i] + hist[i] * (p - i)) / std::max(1u, samples);
     };
     const double gain = keyGain(below(0.5), below(1 - KEY_OVER)), brightest = below(1 - HDR_BLOWN);
-    const Look look(gain, brightest, punch);
+    const Look look = deepest ? Look(gain, brightest, punch, DEEP_RANGE, crowd) : Look(gain, brightest, punch);
     if (info) {
         info->range = brightest;
         info->bright = (double)over / samples;
@@ -2386,14 +2500,17 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     }
 
     /* The finished values for all light, and what the camera alone makes of it. */
-    const int emax = std::max({ (int)light[0][255], (int)light[2][255], LIGHT });
+    const int emax = std::max({ (int)light[0][255], (int)light[2][255], (int)light[3][255], LIGHT });
     Buffer<uint8_t> tone((size_t)emax + 1), plain((size_t)LIGHT + 1);
     parallelFor(emax + 1, [&](int first, int last) {
         for (int e = first; e < last; e++)
-            tone[e] = (uint8_t)clampi((int)lround(look.value((double)e / LIGHT)), 0, 255);
+            tone[e] = (uint8_t)clampi((int)lround(look.value(unpack(e))), 0, 255);
     }, 1024);
     for (int e = 0; e <= LIGHT; e++)
         plain[e] = (uint8_t)lround(toValue((double)e / LIGHT));
+    std::vector<int> wide(65536 >> 5);  /* unpack() of every 32nd number, in LIGHT steps */
+    for (size_t i = 0; i < wide.size(); i++)
+        wide[i] = (int)lround(LIGHT * unpack(32.0 * i + 16));
     /* For each finished value the light the camera would need for it, and how much the colours turn pale, of 256. */
     int needed[256], palest[256];
     /* 2^20 / v, dividing takes long. */
@@ -2420,6 +2537,8 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
          * their weights of the +2 EV frame.
          */
         Buffer<uint8_t> nodes(12 * (size_t)cw), moved(2 * 6 * (size_t)cw), means(4 * (size_t)cw);
+        Buffer<uint8_t> under(deepest ? 3 * (size_t)w : 0);     /* the much darker picture's rows, like row[] */
+        Buffer<uint16_t> dark(deepest ? 3 * (size_t)cw : 0);    /* red, green and blue of both dark pictures together */
         Buffer<uint16_t> levels(8 * 2 * (size_t)cw), parts(2 * (size_t)cw);
         uint16_t *wd = parts.data(), *wb = wd + cw;
         uint8_t *node[12], *row[6], *mean[4];
@@ -2475,6 +2594,38 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 cu[i] = u;
                 cv[i] = v;
             }
+            if (deepest) {
+                shiftRow(&deepest->y[(size_t)clampi(2 * cy + deepY, 0, h - 1) * w], w, deepX, under.data());
+                shiftRow(&deepest->y[(size_t)clampi(2 * cy + 1 + deepY, 0, h - 1) * w], w, deepX, under.data() + w);
+                const size_t crow = (size_t)clampi(cy + deepY / 2, 0, ch - 1) * cw;
+                shiftRow(&deepest->u[crow], cw, deepX / 2, under.data() + 2 * w);
+                shiftRow(&deepest->v[crow], cw, deepX / 2, under.data() + 2 * w + cw);
+                for (int x = 0; x < cw; x++) {
+                    const Rgb c = toRgb(mean[0][x], cu[0][x], cv[0][x]);
+                    const int peak = std::max(std::max(c.r, c.g), c.b);
+                    int e[3] = { light[0][c.r], light[0][c.g], light[0][c.b] };
+                    if (peak > DEEP_FROM) {
+                        const uint8_t *a = under.data() + 2 * x, *b = a + w;
+                        const int part = std::min(256, 256 * (peak - DEEP_FROM) / (DEEP_TO - DEEP_FROM));
+                        const Rgb d = toRgb((a[0] + a[1] + b[0] + b[1] + 2) >> 2, under[2 * w + x], under[2 * w + cw + x]);
+                        /* What is clipped has at least the light of the last value that isn't. At the edge of a lamp
+                         * the much darker picture is already black, and only pixels that are bright themselves need it. */
+                        const auto least = [&](int own) { return (int)light[0][std::min(own, DEEP_TO)]; };
+                        const int q[3] = { std::max((int)light[3][d.r], least(c.r)), std::max((int)light[3][d.g], least(c.g)),
+                                           std::max((int)light[3][d.b], least(c.b)) };
+                        for (int k = 0; k < 3; k++)
+                            e[k] += (q[k] - e[k]) * part >> 8;
+                        for (int k = 0; k < 4; k++) {
+                            const int own = row[k >> 1][2 * x + (k & 1)];
+                            const int much = std::min(part, clampi(256 * (own - DEEP_FROM + 40) / 60, 0, 256));
+                            uint16_t &p = level[k >> 1][2 * x + (k & 1)];
+                            p = (uint16_t)(p + ((std::max((int)light[3][(k >> 1 ? b : a)[k & 1]], least(own)) - p) * much >> 8));
+                        }
+                    }
+                    for (int k = 0; k < 3; k++)
+                        dark[3 * (size_t)x + k] = (uint16_t)e[k];
+                }
+            }
             if (lit && most < 1) {  /* the reference is merged from several */
                 stayNearRow(level[2], LIGHT / 200, w, level[4]);
                 stayNearRow(level[3], LIGHT / 200, w, level[5]);
@@ -2482,6 +2633,30 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
             atLeastRow(level[2], light[1][RESP_REF_MAX], w, level[0]);
             atLeastRow(level[3], light[1][RESP_REF_MAX], w, level[1]);
             blendRow(mean[1], node, Distance(cy), range, ex, cw, level[6], level[7], wd, wb);
+            if (deepest) {
+                /*
+                 * The weights come from blocks, where small lamps or gaps in a shutter get lost. With this much light the
+                 * difference would show, so every pixel that is white gets the dark pictures if they are brighter.
+                 */
+                const uint8_t *const r[2] = { &frames[1].y[(size_t)(2 * cy) * w], &frames[1].y[(size_t)(2 * cy + 1) * w] };
+                for (int x = 0; x < cw; x++) {
+                    if (mean[1][x] < 140 || wd[x] >= 4090)
+                        continue;
+                    int most = 0;
+                    for (int k = 0; k < 4; k++) {
+                        const int at = 2 * x + (k & 1), part = clampi((r[k >> 1][at] - 232) * 16, 0, 256), e = level[k >> 1][at];
+                        uint16_t &p = level[6 + (k >> 1)][at];
+                        if (part > 0 && e > LIGHT && e > p) {
+                            p = (uint16_t)(p + ((e - p) * part >> 8));
+                            most += part;
+                        }
+                    }
+                    if (most > 0) {
+                        wd[x] = (uint16_t)std::max((int)wd[x], 4 * most);
+                        wb[x] = (uint16_t)std::min((int)wb[x], 4096 - wd[x]);
+                    }
+                }
+            }
             /* the highlight curve */
             uint8_t *o0 = &out->y[(size_t)(2 * cy) * w], *o1 = o0 + w;
             for (int x = 0; x < w; x++) {
@@ -2503,7 +2678,10 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     const int own = 4096 - wd[x] - wb[x];
                     for (int &q : e)
                         q *= own;
-                    if (wd[x]) {
+                    if (wd[x] && deepest) {
+                        for (int q = 0; q < 3; q++)
+                            e[q] += dark[3 * (size_t)x + q] * wd[x];
+                    } else if (wd[x]) {
                         const Rgb d = toRgb(mean[0][x], cu[0][x], cv[0][x]);
                         e[0] += light[0][d.r] * wd[x];
                         e[1] += light[0][d.g] * wd[x];
@@ -2518,13 +2696,17 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     for (int &q : e)
                         q >>= 12;
                 }
-                const int y = mean[3][x], own = std::max((77 * e[0] + 150 * e[1] + 29 * e[2]) >> 8, 8);
+                int t[3] = { e[0], e[1], e[2] };  /* without the packing of what is very bright */
+                if (std::max(std::max(e[0], e[1]), e[2]) > PACK_FROM)
+                    for (int &q : t)
+                        q = wide[q >> 5];
+                const int y = mean[3][x], own = std::max((77 * t[0] + 150 * t[1] + 29 * t[2]) >> 8, 8);
                 const float same = (float)needed[y] / own;  /* the exposure it would take */
                 int su = 0, sv = 0;  /* colours as shares of the brightness, in 1/4096 */
                 for (int way = 0; way < 2; way++) {
                     int c[3];
                     for (int q = 0; q < 3; q++)
-                        c[q] = way ? tone[std::min(e[q], emax)] : plain[std::min((int)(e[q] * same), LIGHT)];
+                        c[q] = way ? tone[std::min(e[q], emax)] : plain[std::min((int)(t[q] * same), LIGHT)];
                     const int g = std::max((77 * c[0] + 150 * c[1] + 29 * c[2]) >> 8, 8), count = way ? palest[y] : 256 - palest[y];
                     su += ((c[2] - g) * part[g] >> 8) * count;
                     sv += ((c[0] - g) * part[g] >> 8) * count;

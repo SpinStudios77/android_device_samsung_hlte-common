@@ -286,7 +286,8 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
  *         shadows are lifted (see nightToneMap), 0 leaves them alone; punch - how steeply bright areas
  *         rise towards white: 1 like the camera's own curve, 0 keeps them as dark as possible; most - the
  *         largest share of the +2 EV frame in dark areas: less than 1 if the 0 EV one is itself merged from
- *         several, so that all of them help against the noise.
+ *         several, so that all of them help against the noise; deepest - if not null, a much darker picture than
+ *         frames[0], for windows and lamps that are white in that one, too; deepX/deepY - its offsets.
  * Returns: nothing.
  */
 struct FuseInfo {
@@ -297,7 +298,8 @@ struct FuseInfo {
 };
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info = nullptr,
           double lift = 0,
-          double punch = 0.3, double most = 1);
+          double punch = 0.3, double most = 1,
+          const Frame *deepest = nullptr, int deepX = 0, int deepY = 0);
 
 /*
  * Brief: give a picture that needs no merging the overall brightness that fuse() would give it.
@@ -312,6 +314,13 @@ double balance(Frame *img);
  * Returns: the share of clipped pixels, 0..1.
  */
 double clippedShare(const Frame &img);
+
+/*
+ * Brief: how bright a picture is, for comparing two exposures of the same scene.
+ * Params: img - the picture.
+ * Returns: the mean of its luma, 0 to 255.
+ */
+double brightness(const Frame &img);
 
 /* What the EXIF of a merged (HDR / night) shot says. */
 struct ExifInfo {

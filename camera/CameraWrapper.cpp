@@ -229,6 +229,13 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define PHOTO_NR_STRENGTH 1.5
 #define PHOTO_CHROMA_RADIUS 4
 #define HDR_NR_STRENGTH 1.5
+/*
+ * "1" tells ExposureHelper.cpp that the next series is for an HDR photo: if something is blown out, its first two pictures are
+ * then 6 and 3 EV darker than the normal one. Without that, number 1 is a normal picture; it counts as dark if it
+ * has less than DARK_SHARE of the brightness of the normal ones.
+ */
+#define SERIES_DEEP_PROP "camera.series.deep"
+#define DARK_SHARE 0.6
 #define HDR_CHROMA_RADIUS 4
 #define SMART_CHROMA_RADIUS 4
 #define NR_CHROMA_SIGMA 12.0
@@ -1348,16 +1355,20 @@ static void shot_worker()
     } else if (series) {  /* the back camera */
         auto arrived = t0;  /* of the last frame */
         const bool several = expected > BRIGHT_FRAMES;  /* the normal ones are merged */
-        const int first = several ? 2 : 1;              /* number of the first normal one, here */
+        const int second = mode == SHOT_HDR ? 1 : 0;    /* HDR has a second dark one */
+        const int first = (several ? 2 : 1) + second;   /* number of the first normal one, here */
         const std::vector<std::pair<int, int>> dead = dead_pixels();
         hdr::NightMerger merger;
-        hdr::Frame f, dark, bright;
+        hdr::Frame f, dark, bright, deepest;
         char shifts[64] = "";
         while (used < expected && shot_next_frame(&f)) {
             arrived = std::chrono::steady_clock::now();
             if (f.width == SENSOR_WIDTH && f.height == SENSOR_HEIGHT)
                 hdr::replaceDead(&f, dead);
             if (used == 0) {
+                dark = std::move(f);
+            } else if (used == second) {
+                deepest = std::move(dark);  /* the first one was the darkest */
                 dark = std::move(f);
             } else if (used < first) {
                 bright = std::move(f);
@@ -1378,9 +1389,15 @@ static void shot_worker()
         if (several && used > first)
             merger.average(&result);
         else if (used > 0 && used <= first)
-            result = std::move(used == 1 ? dark : bright);  /* better than nothing */
+            result = std::move(bright.width > 0 ? bright : dark);  /* better than nothing */
         auto t1 = std::chrono::steady_clock::now();
         hdr::FuseInfo info;
+        if (used > first && deepest.width > 0 && hdr::brightness(dark) > DARK_SHARE * hdr::brightness(result)) {
+            /* Nothing was blown out, or the exposure helper isn't ours: number 1 was a normal picture. */
+            dark = std::move(deepest);
+            deepest = hdr::Frame();
+        }
+        const bool deep = deepest.width > 0;
         const double clipped = used > 0 ? hdr::clippedShare(result) : 0;
         if ((clipped >= SMART_CLIPPED || bright.width > 0) && dark.width > 0 && used > first) {
             int dx[HDR_FRAMES] = {0}, dy[HDR_FRAMES] = {0};
@@ -1394,13 +1411,22 @@ static void shot_worker()
                 aligner.shiftOf(dark, &dx[0], &dy[0]);
             }
             const int count = bright.width > 0 ? 3 : 2;
+            int deepX = 0, deepY = 0;
+            if (deep) {
+                /* It is nearly black where the normal picture shows anything, so it is lined up with the dark one. */
+                hdr::Aligner aligner;
+                aligner.setReference(dark);
+                aligner.shiftOf(deepest, &deepX, &deepY);
+            }
             hdr::Frame all[HDR_FRAMES] = { std::move(dark), std::move(result), std::move(bright) };
-            hdr::fuse(all, count, dx, dy, &result, &info, 0, mode == SHOT_HDR ? HDR_PUNCH : PHOTO_PUNCH, BRIGHT_SHARE);
+            hdr::fuse(all, count, dx, dy, &result, &info, 0, mode == SHOT_HDR ? HDR_PUNCH : PHOTO_PUNCH, BRIGHT_SHARE,
+                      deep ? &deepest : nullptr, dx[0] + deepX, dy[0] + deepY);
         } else if (used > 1) {
             info.gain = hdr::balance(&result);
         }
         dark = hdr::Frame();
         bright = hdr::Frame();
+        deepest = hdr::Frame();
         auto t2 = std::chrono::steady_clock::now();
         const double noise = used > 0 ? hdr::estimateNoise(result) : 0;
         const int iso = shot_iso(vendor);
@@ -1506,7 +1532,7 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.series = mode == SHOT_SMART ? SMART_FRAMES : id != 0 ? 0 : mode == SHOT_NIGHT && gNightSeries ? NIGHT_SERIES :
                    mode == SHOT_HDR && gHdrSeries ? HDR_SERIES : 0;
     if (mode != SHOT_SMART && gShot.series)
-        gShot.expected = 2 + gShot.series - SMART_FIRST;
+        gShot.expected = 2 + gShot.series - SMART_FIRST + (mode == SHOT_HDR);  /* HDR also uses number 1 */
     gShot.owed = gShot.series ? gShot.series : mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     gShot.received = 0;
     gShot.frames.clear();
@@ -1548,7 +1574,7 @@ static bool shot_take_frame(const camera_memory_t *data)
         return true;
     if (gShot.series) {
         const int number = gShot.series - 1 - gShot.owed;
-        if (number == 1 || (number == 2 && gShot.expected == BRIGHT_FRAMES))
+        if ((number == 1 && gShot.mode != SHOT_HDR) || (number == 2 && gShot.expected == BRIGHT_FRAMES))
             return true;  /* one of the exposures in between */
     }
     const uint8_t *p = (const uint8_t *)data->data;
@@ -2318,6 +2344,8 @@ int camera_take_picture(struct camera_device * device)
         if (set_burst(device, series))
             mode = SHOT_SMART;
     }
+    if (id == 0 && mode != SHOT_NORMAL)
+        property_set(SERIES_DEEP_PROP, mode == SHOT_HDR ? "1" : "0");
     if (mode != SHOT_NORMAL)
         shot_arm(device, mode, frames);
     else
