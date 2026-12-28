@@ -203,6 +203,11 @@ private:
     static constexpr float DARK = 160;          /* places darker than that are mostly noise; */
     static constexpr float DARK_PEAK = 2;       /* a peak must be that much higher than the lowest value there, */
     static constexpr float WEAK = 4 * NOTHING;  /* and also where the sharpness is that low */
+    /*
+     * In the dark noise is most of the value: a peak is only a fifth higher than the rest. It counts if it is higher than half of
+     * all values by FAINT_PEAK and FAINT_NOISE times the jitter, and one next to it by FAINT_BESIDE, too: chance has no width.
+     */
+    static constexpr float FAINT_PEAK = 1.08f, FAINT_NOISE = 4, FAINT_BESIDE = 1.03f;
     static constexpr float BEND = 0.015f;   /* three values that bend more than that make a peak */
     /*
      * A real peak bends by about 0.19 between the three values of a probe, by 0.05 if there is little to see. Without a full
@@ -530,6 +535,54 @@ private:
             probe((float)mLens, (f + mLast) / 2);
     }
 
+    /*
+     * Brief: whether a sweep in the dark has a peak that isn't chance, see FAINT_PEAK.
+     * Params: best - the highest value.
+     * Returns: true if so.
+     */
+    bool faint(float best) const {
+        if (mCount < 6)
+            return false;
+        float v[SAMPLES];
+        int at = 0;
+        for (int i = 0; i < mCount; i++) {
+            if (mValue[i] == best)
+                at = mAt[i];
+            int k = i;
+            for (; k > 0 && v[k - 1] > mValue[i]; k--)
+                v[k] = v[k - 1];
+            v[k] = mValue[i];
+        }
+        const float half = v[mCount / 2];
+        bool beside = false;
+        for (int i = 0; i < mCount; i++)
+            beside = beside || (mAt[i] != at && abs(mAt[i] - at) < 1.6f * mStep && mValue[i] > FAINT_BESIDE * half);
+        return beside && best > (FAINT_PEAK + FAINT_NOISE * mNoise) * half;
+    }
+
+    /*
+     * Brief: where the lens goes if a sweep has found nothing: back to where it was if that was sharp, but not if it is just as
+     *        good at the usual place, where all but close things are sharp. Else it would stay near after a hand was there.
+     * Params: none.
+     * Returns: lens position.
+     */
+    int resting() const {
+        const int usual = mFar + 12;
+        if (!mGood)
+            return usual;
+        const float here = valueAt(mBefore), there = valueAt(usual);
+        return !mOnce && mBefore > mFar + 60 && here > 0 && there > 0.97f * here ? usual : mBefore;
+    }
+
+    /* Brief: the sweep's value closest to a place. Params: p - lens position. Returns: the sharpness, 0 if none is near. */
+    float valueAt(int p) const {
+        int best = -1;
+        for (int i = 0; i < mCount; i++)
+            if (best < 0 || abs(mAt[i] - p) < abs(mAt[best] - p))
+                best = i;
+        return best >= 0 && abs(mAt[best] - p) <= mStep ? mValue[best] : 0;
+    }
+
     /* Brief: next step of a sweep. Params: f - sharpness; at - lens position of that picture. Returns: nothing. */
     void onSweep(float f, int at) {
         if (mInPhase <= DELAY) {    /* the pictures before the lens arrived */
@@ -574,12 +627,12 @@ private:
             }
         /* After a tap the lens is usually right already, and the brightness changes with the search. */
         const bool weak = mView.light > 0 && (mView.light < DARK || mTop < WEAK);
-        const bool nothing = best < (weak ? DARK_PEAK : (mOnce ? 1.2f : 1.1f) + 2 * mNoise) * least ||
-                             (count && far / count > (mOnce ? 0.9f : 0.92f) * best);
+        const bool nothing = !(weak && faint(best)) && (best < (weak ? DARK_PEAK : (mOnce ? 1.2f : 1.1f) + 2 * mNoise) * least ||
+                                                        (count && far / count > (mOnce ? 0.9f : 0.92f) * best));
         if (p < 0 || (nothing && !mInside)) {
             /* Nothing to focus on. */
             mBare = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
-            settle(mGood ? mBefore : mFar + 12, false);
+            settle(resting(), false);
             return;
         }
         probe(p, 0);
@@ -669,6 +722,11 @@ private:
         if (!mSwept && !slope && ((alike && !(mOnce && first && real)) || poor)) {
             /* Everything looks alike: the peak is far away, or there is nothing to see. */
             sweep();
+            return;
+        }
+        if (!mOnce && mSwept && mBase > mFar + 60 && up > 0 && down > 0 && bend < BEND && here < side * (1 + SAME)) {
+            /* The sweep pointed here, near, but all three values are the same: no peak, somebody has moved. */
+            settle(mFar + 12, false);
             return;
         }
         if ((peaked && !poor) || mRound >= ROUNDS || (mOnce && (mSwept || mRound > 1))) {
