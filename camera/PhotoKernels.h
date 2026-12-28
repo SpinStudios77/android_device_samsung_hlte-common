@@ -622,6 +622,59 @@ struct GrainLimit {
     }
 };
 
+/* Samples per side of a cell of the texture map, see textureMap() in HdrFusion.cpp. activeRow() counts on 8. */
+const int TEXTURE_CELL = 8;
+
+/*
+ * Brief: count the samples of a row that differ from their 4 neighbours by more than a limit.
+ * Params: s - the row, with rows above and below it (up to 4095); w - its length; limit - for each cell of TEXTURE_CELL samples;
+ *         cells - how many; count - grows by the number found in each cell. The last cell may be cut off, it looks
+ *         at the last TEXTURE_CELL samples then. The first and the last sample are never counted.
+ * Returns: nothing.
+ */
+inline void activeRow(const uint16_t *s, int w, const uint16_t *limit, int cells, uint8_t *count) {
+    for (int c = 0; c < cells; c++) {
+        const uint16_t *p = s + clampi(c * TEXTURE_CELL, 1, w - 1 - TEXTURE_CELL);
+        const uint16x8_t near = vaddq_u16(vaddq_u16(vld1q_u16(p - 1), vld1q_u16(p + 1)), vaddq_u16(vld1q_u16(p - w), vld1q_u16(p + w)));
+        const uint16x8_t much = vcgtq_u16(vabdq_u16(vshlq_n_u16(vld1q_u16(p), 2), near), vdupq_n_u16(limit[c]));
+        count[c] = (uint8_t)(count[c] + vget_lane_u64(vpaddl_u32(vpaddl_u16(vpaddl_u8(vshr_n_u8(vmovn_u16(much), 7)))), 0));
+    }
+}
+
+/*
+ * Brief: mix a filtered row with the original one.
+ * Params: s - original; f - filtered (up to 4095); share - how much of the filtered one counts, 128 = all; n - length (at least 8);
+ *         d - receives n values, may be f.
+ * Returns: nothing.
+ */
+inline void blendRow(const uint16_t *s, const uint16_t *f, const uint8_t *share, int n, uint16_t *d) {
+    int x = 0;
+    for (; x + 8 <= n; x += 8) {
+        const int16x8_t a = vreinterpretq_s16_u16(vld1q_u16(s + x)), b = vreinterpretq_s16_u16(vld1q_u16(f + x));
+        const int16x8_t part = vreinterpretq_s16_u16(vshll_n_u8(vld1_u8(share + x), 7));  /* 128 -> 16384 */
+        vst1q_u16(d + x, vreinterpretq_u16_s16(vaddq_s16(a, vrshrq_n_s16(vqdmulhq_s16(vshlq_n_s16(vsubq_s16(b, a), 3), part), 2))));
+    }
+    for (; x < n; x++)
+        d[x] = (uint16_t)(s[x] + (((f[x] - s[x]) * share[x] + 64) >> 7));
+}
+
+/*
+ * Brief: the same for pixels.
+ * Params: see above.
+ * Returns: nothing.
+ */
+inline void blendRow(const uint8_t *s, const uint8_t *f, const uint8_t *share, int n, uint8_t *d) {
+    int x = 0;
+    for (; x + 8 <= n; x += 8) {
+        const uint8x8_t a = vld1_u8(s + x), part = vld1_u8(share + x);
+        /* a * (128 - part) + f * part, both products fit: 255 * 128 */
+        const uint16x8_t sum = vmlal_u8(vmull_u8(a, vsub_u8(vdup_n_u8(128), part)), vld1_u8(f + x), part);
+        vst1_u8(d + x, vrshrn_n_u16(sum, 7));
+    }
+    for (; x < n; x++)
+        d[x] = (uint8_t)((s[x] * (128 - share[x]) + f[x] * share[x] + 64) >> 7);
+}
+
 /*
  * Brief: smooth the grain of single pixels: every pixel moves towards its 8 neighbours. A
  *        neighbour that differs by little counts fully, one that differs by the limit or more is

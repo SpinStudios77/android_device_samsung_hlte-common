@@ -123,13 +123,38 @@ const int LUMA_NR_RADIUS = 3;
  */
 const double GRAIN_RANGE = 4.0;
 const double GRAIN_SHARE = 0.75;
+/*
+ * How much of the noise reduction counts: NR_LEAST in a picture with up to NR_CLEAN levels of noise, where nobody sees it,
+ * and NR_FULL from NR_NOISY levels on. A little of the grain always stays, without it surfaces look like plastic.
+ */
+const double NR_LEAST = 0.2, NR_FULL = 0.92, NR_CLEAN = 0.8, NR_NOISY = 2.4;
+/*
+ * The same by the sensitivity. The camera chip smooths its pictures before we get them, but not evenly: from about ISO 800 on
+ * there are calm places next to patches full of dots, and nothing in the picture tells those from fine texture.
+ */
+const double ISO_CLEAN = 160, ISO_NOISY = 800;
+/* The grain is left alone up to GRAIN_NONE levels of noise, and softened as described from GRAIN_FULL on. */
+const double GRAIN_NONE = 0.7, GRAIN_FULL = 2.2;
 /* The darkest areas are smoothed as if their noise was that share stronger. */
 const double NR_DARK = 0.6;
 /*
- * Detail at half resolution, in 1/4 levels: differences to the surroundings grow by CRISP / 256, those under CRISP_LEAST
- * not at all, and by what CRISP_MOST would at most.
+ * How noise is told from texture, see NoiseScale::measure(): that share of the calmest places counts, in noisy pictures
+ * CALM_NOISY, and their differences are that much smaller than those of all places if there is only noise.
  */
-const int CRISP = 110, CRISP_LEAST = 5, CRISP_MOST = 56;
+const double CALM = 0.15, CALM_BELOW = 0.88, CALM_NOISY = 0.5;
+/*
+ * Textures, see textureMap(): cells where more than TEXTURE_FROM of the samples differ from their neighbours by more than
+ * noise usually does begin to keep what they have, from TEXTURE_TO on they keep TEXTURE_KEEP of it. Noise alone gives 0.32.
+ */
+const double TEXTURE_FROM = 0.46, TEXTURE_TO = 0.68, TEXTURE_KEEP = 0.9;
+/* In noisy pictures: TEXTURE_NOISY of it, and the differences have to be larger by TEXTURE_MORE. */
+const double TEXTURE_NOISY = 0.5, TEXTURE_MORE = 0.3;
+/*
+ * Detail at half resolution, in 1/4 levels: differences to the surroundings grow by CRISP / 256, those under CRISP_NOISE
+ * times the noise not at all, and by what CRISP_MOST would at most.
+ */
+const int CRISP = 44, CRISP_MOST = 40;
+const double CRISP_NOISE = 0.8;
 /* Dark dots: the ring around one may differ by DOT_EVEN times the noise, see dotsRow(). */
 const double DOT_EVEN = 4.5;
 /*
@@ -141,6 +166,8 @@ const int PATCH_RADIUS = 6;
 const int PATCH_PASSES = 2;
 const double PATCH_LUMA = 14.0;
 const double PATCH_COLOUR = 4.5;
+/* In pictures without noise only that share of it, and of the range smoothChroma() is told: small differences are real there. */
+const double COLOUR_CLEAN = 0.4;
 /*
  * Near the sensor's limit (ISO 3200 and more) noise is stronger than these differences and would be taken for
  * real ones. So they are at least that many times the noise of the blocks, but at most PATCH_WIDEST as large.
@@ -150,7 +177,7 @@ const double PATCH_WIDEST = 4.0;
 /* Colours are smoothed among samples whose luma differs by up to this many times the luma's noise. */
 const double CHROMA_NOISE = 3.0;
 /* Luma noise reduction gets stronger by NR_MORE for each level of noise above NR_FROM, at most by NR_MOST. */
-const double NR_FROM = 1.8, NR_MORE = 0.25, NR_MOST = 1.2;
+const double NR_FROM = 1.8, NR_MORE = 0.2, NR_MOST = 0.8;
 /* Night shots: luma noise reduction strength (in units of the measured noise). */
 const double NIGHT_NR = 1.5;
 /*
@@ -769,12 +796,12 @@ int NightMerger::average(Frame *out) {
     return used;
 }
 
-int NightMerger::finish(Frame *out, double lift, bool faces) {
+int NightMerger::finish(Frame *out, double lift, bool faces, int iso) {
     const int used = average(out);
 
     /* Chroma noise (the red/green blotches of dark areas), then the luma blotches. */
-    smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA);
-    denoiseLuma(out, NIGHT_NR);
+    smoothChroma(out, CHROMA_RADIUS, CHROMA_SIGMA, iso);
+    denoiseLuma(out, NIGHT_NR, iso);
     if (lift > 0) {
         /* A light white balance, then open up the shadows. */
         neutralizeCast(out, NIGHT_WB, nullptr, nullptr, faces);
@@ -786,17 +813,38 @@ int NightMerger::finish(Frame *out, double lift, bool faces) {
 
 namespace {
 
+/*
+ * Brief: a soft step.
+ * Params: e0/e1 - where it begins and ends; x - position.
+ * Returns: 0 up to e0, 1 from e1 on, in between a smooth rise.
+ */
+double smooth(double e0, double e1, double x) {
+    double t = (x - e0) / (e1 - e0);
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    return t * t * (3 - 2 * t);
+}
+
 template <typename T> void downsum(const T *src, int w, int h, Buffer<uint16_t> *dst);  /* see below */
-template <typename T> double noiseOf(const T *plane, int w, int h, int white);            /* see below */
+template <typename T> double noiseOf(const T *plane, int w, int h, int white, double calm = CALM);  /* see below */
+
+/*
+ * Brief: how noisy a picture is taken to be.
+ * Params: iso - the sensitivity it was taken with, 0 if not known; noise - its measured noise in levels.
+ * Returns: 0 = clean, 1 = as much noise reduction as there is.
+ */
+double noisiness(int iso, double noise) {
+    const double seen = smooth(NR_CLEAN, NR_NOISY, noise);
+    return iso > 0 ? std::max(seen, smooth(0, 1, log(iso / ISO_CLEAN) / log(ISO_NOISY / ISO_CLEAN))) : seen;
+}
 
 /*
  * Brief: remove large faint colour patches: means of blocks of chroma samples are smoothed among
  *        blocks of similar brightness and colour, and what that changes is added to the
  *        samples, smoothly enlarged. Real differences in colour are stronger, so they stay.
- * Params: img - the image, changed in place.
+ * Params: img - the image, changed in place; much - how noisy it is, 0 to 1, see noisiness().
  * Returns: nothing.
  */
-void smoothPatches(Frame *img) {
+void smoothPatches(Frame *img, double much) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
     const int bw = cw / PATCH_BLOCK, bh = ch / PATCH_BLOCK;
     if (bw < 2 * PATCH_RADIUS || bh < 2 * PATCH_RADIUS)
@@ -825,8 +873,9 @@ void smoothPatches(Frame *img) {
     const auto wide = [&](double least, double noise) {
         return std::min(PATCH_WIDEST * least, std::max(least, PATCH_NOISE * noise));
     };
-    const double wl = wide(PATCH_LUMA, noiseOf(sum[0].data(), bw, bh, 64 * 255) / 64);
-    const double wc = wide(PATCH_COLOUR, std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255), noiseOf(sum[2].data(), bw, bh, 16 * 255)) / 16);
+    const double least = COLOUR_CLEAN + (1 - COLOUR_CLEAN) * much, calm = CALM + (CALM_NOISY - CALM) * much;
+    const double wl = wide(PATCH_LUMA, noiseOf(sum[0].data(), bw, bh, 64 * 255, calm) / 64);
+    const double wc = wide(least * PATCH_COLOUR, std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255, calm), noiseOf(sum[2].data(), bw, bh, 16 * 255, calm)) / 16);
     /* Weight by difference: Tukey's biweight, which is 0 at sqrt(5) times the value where a Gaussian's slope is steepest. */
     const float luma = (float)(1 / (5 * wl * wl)), colour = (float)(1 / (5 * wc * wc));
     for (int pass = 0; pass < 2 * PATCH_PASSES; pass++) {
@@ -877,7 +926,7 @@ void smoothPatches(Frame *img) {
 
 }  // namespace
 
-void smoothChroma(Frame *img, int radius, double sigma) {
+void smoothChroma(Frame *img, int radius, double sigma, int iso) {
     /*
      * Cross-bilateral smoothing of U and V at chroma resolution, guided by the
      * luma of each 2x2 block, so colour doesn't bleed across edges. Separable:
@@ -886,7 +935,10 @@ void smoothChroma(Frame *img, int radius, double sigma) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
     if (cw < 8 || ch < 1)
         return;
-    const double grain = noiseOf(img->y.data(), w, 2 * ch, 255) / 2;  /* of the guide, means of 4 samples */
+    const double much = noisiness(iso, noiseOf(img->y.data(), w, 2 * ch, 255));
+    /* of the guide, means of 4 samples */
+    const double grain = noiseOf(img->y.data(), w, 2 * ch, 255, CALM + (CALM_NOISY - CALM) * much) / 2;
+    sigma *= COLOUR_CLEAN + (1 - COLOUR_CLEAN) * much;
     if (CHROMA_NOISE * grain > sigma) {
         radius = std::min(2 * radius, (int)lround(radius * CHROMA_NOISE * grain / sigma));
         sigma = std::min(2 * sigma, CHROMA_NOISE * grain);
@@ -939,21 +991,10 @@ void smoothChroma(Frame *img, int radius, double sigma) {
             }
         }
     });
-    smoothPatches(img);
+    smoothPatches(img, much);
 }
 
 namespace {
-
-/*
- * Brief: a soft step.
- * Params: e0/e1 - where it begins and ends; x - position.
- * Returns: 0 up to e0, 1 from e1 on, in between a smooth rise.
- */
-double smooth(double e0, double e1, double x) {
-    double t = (x - e0) / (e1 - e0);
-    t = t < 0 ? 0 : (t > 1 ? 1 : t);
-    return t * t * (3 - 2 * t);
-}
 
 }  // namespace
 
@@ -1237,56 +1278,66 @@ struct NoiseScale {
     std::vector<uint16_t> to, back;    /* plane value -> even scale, and the other way in 1/1 */
 
     /*
-     * Brief: measure a plane: the median difference between a sample and the mean of its 4 neighbours, on
-     *        a sparse grid, scaled to the standard deviation of white noise.
-     * Params: p - samples; w/h - size; white - the value of white (a multiple of 255); T - sample type.
+     * Brief: measure a plane. Texture looks like noise, so it's measured where the picture is calm: the plane is cut
+     *        into cells of 16 x 16 samples, and for each brightness the calm share of the cells with the smallest
+     *        differences between a sample and its 4 neighbours counts. Noise is everywhere, grass isn't.
+     * Params: p - samples; w/h - size; white - the value of white (a multiple of 255); calm - which share, CALM to
+     *         CALM_NOISY; T - sample type.
      * Returns: false if there is nothing to measure.
      */
-    template <typename T> bool measure(const T *p, int w, int h, int white) {
+    template <typename T> bool measure(const T *p, int w, int h, int white, double calm = CALM) {
         top = white;
-        const int bin = (white + BINS) / BINS, most = 4 * white + 1;
-        const int scale = std::max(1, most / 1024);  /* the histograms' step */
-        std::vector<uint32_t> hist(BINS * (size_t)(most / scale + 1), 0), all(most / scale + 1, 0);
-        const int ystep = std::max(2, h / 256);  /* a few hundred thousand samples are enough */
-        for (int y = 1; y < h - 1; y += ystep) {
-            const T *r = p + (size_t)y * w, *up = r - w, *down = r + w;
-            for (int x = 1 + (y & 1); x < w - 1; x += 2) {
-                const int v = r[x], d = abs(4 * v - r[x - 1] - r[x + 1] - up[x] - down[x]) / scale;
-                if (v < white / 60 || v > white - white / 13)  /* clipped */
-                    continue;
-                hist[(size_t)(v / bin) * (most / scale + 1) + d]++;
-                all[d]++;
+        const int CELL = 16, bin = (white + BINS) / BINS, cw = (w - 2) / CELL, ch = (h - 2) / CELL;
+        if (cw < 1 || ch < 1)
+            return false;
+        const int step = std::max(1, (int)sqrt(cw * (double)ch / 6000));  /* a few thousand cells are enough */
+        std::vector<float> cells[BINS];
+        for (int cy = 0; cy < ch; cy += step) {
+            for (int cx = (cy / step) % step; cx < cw; cx += step) {
+                int sum = 0, all = 0, n = 0;
+                bool clipped = false;
+                for (int y = 0; y < CELL && !clipped; y += 2) {
+                    const T *r = p + (size_t)(1 + cy * CELL + y) * w + 1 + cx * CELL, *up = r - w, *down = r + w;
+                    for (int x = (y >> 1) & 1; x < CELL; x += 2) {
+                        const int v = r[x];
+                        clipped |= v < white / 60 || v > white - white / 13;
+                        sum += abs(4 * v - r[x - 1] - r[x + 1] - up[x] - down[x]);
+                        all += v;
+                        n++;
+                    }
+                }
+                if (!clipped)
+                    cells[std::min(BINS - 1, all / n / bin)].push_back(sum / (float)n);
             }
         }
-        auto median = [&](const uint32_t *n) {
-            uint64_t sum = 0, acc = 0;
-            for (int d = 0; d <= most / scale; d++)
-                sum += n[d];
-            if (sum < 400)
-                return -1.0;
-            int d = 0;
-            while (acc + n[d] < sum / 2)
-                acc += n[d++];
-            /* inside the step, or a quiet picture would only have a few possible results */
-            const double m = scale * (d - 0.5 + (sum / 2.0 - acc) / std::max(1u, n[d]));
-            return std::max(0.0, 1.4826 * m / 4.0 / sqrt(1.25));
-        };
-        mean = median(all.data());
-        if (mean <= 0)
+        double total = 0, weight = 0;
+        for (int i = 0; i < BINS; i++) {
+            std::vector<float> &c = cells[i];
+            sigma[i] = -1;
+            if (c.size() < 12)
+                continue;
+            const size_t k = (size_t)(calm * c.size());
+            std::nth_element(c.begin(), c.begin() + k, c.end());
+            /* white noise of 1 has a mean difference of 3.57; the calm cells are a little below the mean */
+            sigma[i] = c[k] / (3.57 * (CALM_BELOW + (1 - CALM_BELOW) * (calm - CALM) / (0.5 - CALM)));
+            total += sigma[i] * c.size();
+            weight += c.size();
+        }
+        if (weight <= 0 || total <= 0)
             return false;
+        mean = total / weight;
         int last = -1;
         for (int i = 0; i < BINS; i++) {
-            const double s = median(&hist[(size_t)i * (most / scale + 1)]);
-            sigma[i] = s < 0 ? -1 : std::min(3 * mean, std::max(mean / 3, s));
             if (sigma[i] < 0)
                 continue;
+            sigma[i] = std::min(3 * mean, std::max(mean / 3, sigma[i]));
             for (int j = last + 1; j < i; j++)  /* brightnesses that don't occur get what is next to them */
                 sigma[j] = last < 0 ? sigma[i] : sigma[last] + (sigma[i] - sigma[last]) * (j - last) / (i - last);
             last = i;
         }
         for (int j = last + 1; j < BINS; j++)
             sigma[j] = last < 0 ? mean : sigma[last];
-        /* Texture also counts as noise; it differs from step to step, noise doesn't. */
+        /* A brightness that only occurs in textures still stands out from the ones next to it; noise changes slowly. */
         double even[BINS];
         for (int i = 0; i < BINS; i++) {
             const double a = sigma[std::max(0, i - 1)], b = sigma[i], d = sigma[std::min(BINS - 1, i + 1)];
@@ -1436,17 +1487,121 @@ void addUpsampled(const T *full, int w, int h, const Buffer<uint16_t> &filtered,
 
 /*
  * Brief: how strong the noise of a plane is, see NoiseScale::measure().
- * Params: plane - samples; w/h - size; white - the value of white (a multiple of 255).
+ * Params: plane - samples; w/h - size; white - the value of white (a multiple of 255); calm - see there.
  * Returns: the standard deviation in units of the plane, 0 if there is nothing to measure.
  */
-template <typename T> double noiseOf(const T *plane, int w, int h, int white) {
+template <typename T> double noiseOf(const T *plane, int w, int h, int white, double calm) {
     NoiseScale n;
-    return n.measure(plane, w, h, white) ? n.mean : 0;
+    return n.measure(plane, w, h, white, calm) ? n.mean : 0;
+}
+
+/*
+ * Brief: find the textures of a picture, places where most samples differ from their neighbours by more than noise does.
+ *        A single edge only touches a few samples of a cell, so what is next to it doesn't count as texture.
+ * Params: p - the plane at half resolution; w/h - its size; noise - its noise; most - how much of the noise reduction
+ *         places without texture get, 1 = all of it; much - how noisy the picture is, 0 to 1, see noisiness(); map - receives how much each cell of TEXTURE_CELL x TEXTURE_CELL samples
+ *         gets, 128 = all, with one more cell around.
+ * Returns: nothing.
+ */
+void textureMap(const Buffer<uint16_t> &p, int w, int h, const NoiseScale &noise, double most, double much, Buffer<uint8_t> *map) {
+    const double more = 1 + TEXTURE_MORE * much, keep = TEXTURE_KEEP + (TEXTURE_NOISY - TEXTURE_KEEP) * much;
+    const int cw = (w + TEXTURE_CELL - 1) / TEXTURE_CELL, ch = (h + TEXTURE_CELL - 1) / TEXTURE_CELL, mw = cw + 2;
+    Buffer<uint8_t> raw((size_t)mw * (ch + 2));
+    parallelFor(ch, [&](int c0, int c1) {
+        Buffer<uint16_t> limit(cw);
+        Buffer<uint8_t> count(cw);
+        for (int cy = c0; cy < c1; cy++) {
+            /* The last cells may be cut off: they look at the last whole one. */
+            const int top = clampi(cy * TEXTURE_CELL, 1, h - 1 - TEXTURE_CELL);
+            for (int cx = 0; cx < cw; cx++) {
+                const int x = std::min(cx * TEXTURE_CELL + 2, w - 4);
+                const uint16_t *a = &p[(size_t)(top + 2) * w + x], *b = a + 3 * (size_t)w;
+                limit[cx] = (uint16_t)std::max(1L, lround(more * 4 * sqrt(1.25) * noise.at((a[0] + a[3] + b[0] + b[3]) / 4.0)));
+            }
+            std::fill(count.begin(), count.end(), 0);
+            for (int y = top; y < top + TEXTURE_CELL; y++)
+                activeRow(&p[(size_t)y * w], w, limit.data(), cw, count.data());
+            uint8_t *d = &raw[(size_t)(cy + 1) * mw];
+            for (int cx = 0; cx < cw; cx++) {
+                const double f = count[cx] / (double)(TEXTURE_CELL * TEXTURE_CELL);
+                d[cx + 1] = (uint8_t)lround(128 * most * (1 - keep * smooth(TEXTURE_FROM, TEXTURE_TO, f)));
+            }
+            d[0] = d[1];
+            d[cw + 1] = d[cw];
+        }
+    }, 4);
+    std::copy_n(&raw[mw], mw, &raw[0]);
+    std::copy_n(&raw[(size_t)ch * mw], mw, &raw[(size_t)(ch + 1) * mw]);
+    /* Neighbouring cells don't differ suddenly. */
+    *map = raw;
+    for (int y = 1; y <= ch; y++) {
+        for (int x = 1; x <= cw; x++) {
+            int sum = 0;
+            for (int k = -1; k <= 1; k++) {
+                const uint8_t *r = &raw[(size_t)(y + k) * mw + x];
+                sum += (k ? 1 : 2) * (r[-1] + 2 * r[0] + r[1]);
+            }
+            (*map)[(size_t)y * mw + x] = (uint8_t)((sum + 8) / 16);
+        }
+    }
+}
+
+/*
+ * Brief: one row of the map of textureMap(), smoothly enlarged.
+ * Params: map - the map; w/h - size of the picture at half resolution; cell - samples of the row per cell (TEXTURE_CELL, or twice
+ *         that for the full picture); y - the row; n - its length; line - workspace; d - receives n values.
+ * Returns: nothing.
+ */
+void textureRow(const Buffer<uint8_t> &map, int w, int h, int cell, int y, int n, std::vector<int> *line, uint8_t *d) {
+    const int cw = (w + TEXTURE_CELL - 1) / TEXTURE_CELL, ch = (h + TEXTURE_CELL - 1) / TEXTURE_CELL, mw = cw + 2;
+    const int at = 2 * y + 1 + cell, row = std::min(at / (2 * cell), ch), part = at - 2 * cell * row;
+    const uint8_t *a = &map[(size_t)row * mw], *b = a + mw;
+    line->resize(mw);
+    for (int x = 0; x < mw; x++)
+        (*line)[x] = a[x] * (2 * cell - part) + b[x] * part;
+    const int all = 4 * cell * cell;
+    for (int x = 0, c = 0, q = cell + 1; x < n; x++) {
+        const int l = (*line)[c], r = (*line)[std::min(c + 1, mw - 1)];
+        d[x] = (uint8_t)((l * (2 * cell - q) + r * q + all / 2) / all);
+        if ((q += 2) > 2 * cell) {
+            q -= 2 * cell;
+            c++;
+        }
+    }
 }
 
 }  // namespace
 
-void denoiseLuma(Frame *img, double strength) {
+int jpegIso(const uint8_t *jpeg, size_t size) {
+    size_t at = 2;
+    while (at + 4 <= size && jpeg[at] == 0xff && jpeg[at + 1] != 0xda) {
+        const size_t length = jpeg[at + 2] << 8 | jpeg[at + 3];
+        if (length < 2 || at + 2 + length > size)
+            return 0;
+        const uint8_t *t = jpeg + at + 10;
+        if (jpeg[at + 1] == 0xe1 && length > 16 && !memcmp(t - 6, "Exif\0", 6)) {
+            const size_t n = length - 8;  /* bytes from t on */
+            const bool big = t[0] == 'M';
+            const auto two = [&](size_t p) -> size_t { return p + 2 > n ? 0 : big ? t[p] << 8 | t[p + 1] : t[p + 1] << 8 | t[p]; };
+            const auto four = [&](size_t p) -> size_t { return big ? two(p) << 16 | two(p + 2) : two(p + 2) << 16 | two(p); };
+            /* the first directory names the one with the exposure, that one has the value */
+            size_t dir = four(4);
+            for (const size_t tag : { 0x8769, 0x8827 }) {
+                size_t found = 0;
+                for (size_t k = 0, all = dir < n ? two(dir) : 0; k < all && dir + 14 + 12 * k <= n; k++)
+                    if (two(dir + 2 + 12 * k) == tag)
+                        found = tag == 0x8827 ? two(dir + 10 + 12 * k) : four(dir + 10 + 12 * k);
+                if (!found || tag == 0x8827)
+                    return (int)found;
+                dir = found;
+            }
+        }
+        at += 2 + length;
+    }
+    return 0;
+}
+
+void denoiseLuma(Frame *img, double strength, int iso) {
     /*
      * Multi-scale luma noise reduction. The noise left after the ISP and the
      * frame averaging is mostly blotches a few pixels wide, which a filter at
@@ -1456,6 +1611,10 @@ void denoiseLuma(Frame *img, double strength) {
      * at that brightness, and only the changes are added back, upsampled:
      * blotches flatten while edges and texture stronger than the noise stay as
      * they were. In the end the grain of single pixels is softened.
+     *
+     * Faint texture (earth, distant trees, grass on a dull day) isn't stronger than the noise, and a filter leaves
+     * a watercolour of it. Nobody sees noise between leaves, but everybody sees when they are gone: where
+     * textureMap() finds texture, the picture stays nearly as it was.
      */
     if (strength <= 0 || img->width < 64 || img->height < 64)
         return;
@@ -1466,6 +1625,9 @@ void denoiseLuma(Frame *img, double strength) {
     NoiseScale noise;  /* of the grain; what comes before the grain filter hardly changes that */
     if (!noise.measure(img->y.data(), w, h, 255))
         return;
+    const double much = noisiness(iso, noise.mean), calm = CALM + (CALM_NOISY - CALM) * much;
+    if (much > 0)
+        noise.measure(img->y.data(), w, h, 255, calm);
     strength += std::min(NR_MOST, NR_MORE * std::max(0.0, noise.mean - NR_FROM));
     {
         /* First the dark dots, before anything spreads them. */
@@ -1503,7 +1665,7 @@ void denoiseLuma(Frame *img, double strength) {
         downsum(l2.data(), lw2, h2, &l3);   /* level 3: an eighth, values x64 */
     auto smoothed = [&](const Buffer<uint16_t> &plane, int pw, int ph, int white, Buffer<uint16_t> *out) {
         NoiseScale noise;
-        if (!noise.measure(plane.data(), pw, ph, white))
+        if (!noise.measure(plane.data(), pw, ph, white, calm))
             return false;
         /* Dark areas get brighter afterwards, and their noise with them. */
         for (int i = 0; i < NoiseScale::BINS; i++) {
@@ -1529,6 +1691,10 @@ void denoiseLuma(Frame *img, double strength) {
         addUpsampled(l1.data(), lw1, h1, f2.empty() ? m2 : f2, l2, 4 * 255, m1.data());
     }
     const bool one = smoothed(two ? m1 : l1, lw1, h1, 4 * 255, &f1);
+    Buffer<uint8_t> map;
+    NoiseScale half;
+    if (half.measure(l1.data(), lw1, h1, 4 * 255, calm))
+        textureMap(l1, lw1, h1, half, NR_LEAST + (NR_FULL - NR_LEAST) * much, much, &map);
     if (one || two) {
         /*
          * Now that the noise is gone, small things can stand out a little more from what is around them: the
@@ -1536,10 +1702,22 @@ void denoiseLuma(Frame *img, double strength) {
          */
         Buffer<uint16_t> &clean = one ? f1 : m1;
         Buffer<uint16_t> soft;
+        if (!map.empty()) {
+            parallelFor(h1, [&](int y0, int y1) {
+                Buffer<uint8_t> keep(lw1);
+                std::vector<int> line;
+                for (int y = y0; y < y1; y++) {
+                    if (y == y0 || !(y & 1))
+                        textureRow(map, lw1, h1, TEXTURE_CELL, y, lw1, &line, keep.data());
+                    blendRow(&l1[(size_t)y * lw1], &clean[(size_t)y * lw1], keep.data(), lw1, &clean[(size_t)y * lw1]);
+                }
+            });
+        }
+        const int least = std::max(2, (int)lround(CRISP_NOISE * half.mean));
         bilateralPlane(clean, lw1, h1, 4000, &soft);
         parallelFor(h1, [&](int y0, int y1) {
             for (int y = y0; y < y1; y++)
-                crispRow(&clean[(size_t)y * lw1], &soft[(size_t)y * lw1], lw1, CRISP_LEAST, CRISP_MOST, CRISP, &clean[(size_t)y * lw1]);
+                crispRow(&clean[(size_t)y * lw1], &soft[(size_t)y * lw1], lw1, least, least + CRISP_MOST, CRISP, &clean[(size_t)y * lw1]);
         });
         addUpsampled(img->y.data(), w, h, clean, l1, 255, img->y.data());
     }
@@ -1548,15 +1726,24 @@ void denoiseLuma(Frame *img, double strength) {
     GrainLimit limit;
     for (int i = 0; i < 64; i++)
         limit.set(i, clampi((int)lround(GRAIN_RANGE * noise.at(4 * i + 2)), 1, 48));
-    const int16_t share = (int16_t)(32767 * std::min(1.0, GRAIN_SHARE * strength / 1.5));
+    const int16_t share = (int16_t)(32767 * std::min(1.0, GRAIN_SHARE * strength / 1.5) * std::max(much, smooth(GRAIN_NONE, GRAIN_FULL, noise.mean)));
+    if (share < 300)
+        return;
     parallelFor(h, [&](int y0, int y1) {
         Buffer<uint8_t> pad(3 * (size_t)(w + 2));
         uint8_t *r[3] = { pad.data(), pad.data() + w + 2, pad.data() + 2 * (w + 2) };
+        Buffer<uint8_t> keep(w);
+        std::vector<int> line;
         padRow(&img->y[(size_t)std::max(y0 - 1, 0) * w], w, 1, r[0]);
         padRow(&img->y[(size_t)y0 * w], w, 1, r[1]);
         for (int y = y0; y < y1; y++) {
             padRow(&img->y[(size_t)std::min(y + 1, h - 1) * w], w, 1, r[2]);
             grainRow(r[0] + 1, r[1] + 1, r[2] + 1, limit, share, w, &out[(size_t)y * w]);
+            if (!map.empty()) {
+                if (y == y0 || !(y & 3))
+                    textureRow(map, lw1, h1, 2 * TEXTURE_CELL, y, w, &line, keep.data());
+                blendRow(r[1] + 1, &out[(size_t)y * w], keep.data(), w, &out[(size_t)y * w]);
+            }
             std::rotate(r, r + 1, r + 3);
         }
     });

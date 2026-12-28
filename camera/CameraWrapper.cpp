@@ -1254,6 +1254,23 @@ static std::vector<std::pair<int, int>> dead_pixels()
     return list;
 }
 
+/**
+ * The sensitivity of the last photo, once its pictures have come.
+ * @param vendor the HAL's camera
+ * @return ISO value, 0 if the HAL doesn't tell
+ */
+static int shot_iso(camera_device_t *vendor)
+{
+    int iso = 0;
+    if (char *now = vendor ? vendor->ops->get_parameters(vendor) : nullptr) {
+        CameraParameters params;
+        params.unflatten(android::String8(now));
+        vendor->ops->put_parameters(vendor, now);
+        iso = std::max(0, params.getInt("exif_iso"));
+    }
+    return iso;
+}
+
 /*
  * Brief: worker of one multi-frame capture: HDR fuses the -2/0/+2 EV bracket,
  *        night averages the same-exposure burst as frames arrive; then encode a
@@ -1313,8 +1330,9 @@ static void shot_worker()
         for (int i = 0; i < HDR_FRAMES; i++)
             bracket[i] = hdr::Frame();  /* free the frames before the noise reduction */
         auto t3 = std::chrono::steady_clock::now();
-        hdr::denoiseLuma(&result, HDR_NR_STRENGTH);
-        hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+        const int iso = shot_iso(vendor);
+        hdr::denoiseLuma(&result, HDR_NR_STRENGTH, iso);
+        hdr::smoothChroma(&result, HDR_CHROMA_RADIUS, NR_CHROMA_SIGMA, iso);
         hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
         if (camera == 0)
             hdr::coolLamps(&result, lamp_strength(vendor));
@@ -1385,9 +1403,10 @@ static void shot_worker()
         bright = hdr::Frame();
         auto t2 = std::chrono::steady_clock::now();
         const double noise = used > 0 ? hdr::estimateNoise(result) : 0;
+        const int iso = shot_iso(vendor);
         if (used > 0) {
-            hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH);
-            hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+            hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH, iso);
+            hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA, iso);
             hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
             if (camera == 0)
                 hdr::coolLamps(&result, lamp_strength(vendor));
@@ -1395,8 +1414,8 @@ static void shot_worker()
             hdr::naturalSkin(&result);
         }
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms, highlights %lld ms, noise "
-              "(%.1f) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright, bright one %.2f", SHOT_NAME[mode], used, result.width, result.height,
-              shifts, ms(t0, arrived), ms(arrived, t1), ms(t1, t2), noise, ms(t2, std::chrono::steady_clock::now()),
+              "(%.1f, ISO %d) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright, bright one %.2f", SHOT_NAME[mode], used, result.width, result.height,
+              shifts, ms(t0, arrived), ms(arrived, t1), ms(t1, t2), noise, iso, ms(t2, std::chrono::steady_clock::now()),
               100 * clipped, info.range, info.gain, info.crisp);
     } else {
         auto arrived = t0;  /* of the last frame */
@@ -1417,7 +1436,7 @@ static void shot_worker()
             used++;
         }
         if (used > 0)
-            merger.finish(&result, camera == 0 ? NIGHT_LIFT : FRONT_LIFT, camera != 0);
+            merger.finish(&result, camera == 0 ? NIGHT_LIFT : FRONT_LIFT, camera != 0, shot_iso(vendor));
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms", SHOT_NAME[mode], used,
               result.width, result.height, shifts, ms(t0, arrived), ms(t0, std::chrono::steady_clock::now()));
     }
@@ -1618,8 +1637,10 @@ static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces)
               (int64_t)img.width * img.height >= PHOTO_NR_MIN_PIXELS;
     auto t1 = clock::now();
     if (ok) {
-        hdr::denoiseLuma(&img, PHOTO_NR_STRENGTH);
-        hdr::smoothChroma(&img, PHOTO_CHROMA_RADIUS, NR_CHROMA_SIGMA);
+        const int iso = hdr::jpegIso(jpeg.data(), jpeg.size());
+        ALOGI("Photo NR: ISO %d", iso);
+        hdr::denoiseLuma(&img, PHOTO_NR_STRENGTH, iso);
+        hdr::smoothChroma(&img, PHOTO_CHROMA_RADIUS, NR_CHROMA_SIGMA, iso);
         hdr::neutralizeCast(&img, PHOTO_WHITE_BALANCE, nullptr, nullptr, faces);
         hdr::naturalSkin(&img);
     }

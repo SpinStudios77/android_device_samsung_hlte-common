@@ -138,7 +138,7 @@ class NightMerger {
      *         looks like a single photo, with less noise; faces - see neutralizeCast().
      * Returns: how many frames went into the merge.
      */
-    int finish(Frame *out, double lift, bool faces = false);
+    int finish(Frame *out, double lift, bool faces = false, int iso = 0);
 
     /*
      * Brief: like finish(), but only the average, without any noise reduction or look.
@@ -192,10 +192,17 @@ void nightToneMap(Frame *img, double lift);
  *        are a hundred pixels wide.
  * Params: img - the image, changed in place; radius - chroma samples each way
  *         (1..16, one chroma sample = 2 pixels); sigma - luma difference at
- *         which two areas stop sharing colour.
+ *         which two areas stop sharing colour, less in clean pictures; iso - the sensitivity it was taken with, 0 if not known.
  * Returns: nothing.
  */
-void smoothChroma(Frame *img, int radius, double sigma);
+void smoothChroma(Frame *img, int radius, double sigma, int iso = 0);
+
+/*
+ * Brief: read the sensitivity from a photo's EXIF data.
+ * Params: jpeg - the file; size - its bytes.
+ * Returns: the ISO value, 0 if there is none.
+ */
+int jpegIso(const uint8_t *jpeg, size_t size);
 
 /*
  * Brief: light automatic white balance: measures the colour cast of the
@@ -247,10 +254,11 @@ double estimateNoise(const Frame &img);
  *        changes are added back. The grain of single pixels is only softened, so
  *        fine detail stays.
  * Params: img - the image, changed in place; strength - filter range in units
- *         of the measured noise (0 turns it off; ~1.5-3 is useful).
+ *         of the measured noise (0 turns it off; ~1.5-3 is useful); iso - the sensitivity it was taken with, 0 if not
+ *         known: pictures with a low one are hardly touched.
  * Returns: nothing.
  */
-void denoiseLuma(Frame *img, double strength);
+void denoiseLuma(Frame *img, double strength, int iso = 0);
 
 /*
  * Brief: estimate the translation of each frame relative to a reference frame,
