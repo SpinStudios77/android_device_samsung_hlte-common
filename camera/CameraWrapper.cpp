@@ -2108,6 +2108,60 @@ static bool set_burst(struct camera_device *device, bool on)
     return on;
 }
 
+/*
+ * A focus the app asked for while the search was running. The camera program would stop the lens in the middle of it, so the
+ * call has to wait, but not the app's thread: the preview comes through the same one with Android's camera2 layer, and stood
+ * still for up to FOCUS_WAIT_MS. A tap also begins like that. Its real call only comes after the first one has returned,
+ * and was dropped if that took longer than 0.5 s: the lens stayed where it was.
+ */
+static struct {
+    std::mutex lock;                /* also held during the call, so that nothing overtakes it */
+    std::condition_variable cond;
+    unsigned number = 0;            /* counts them, an old thread must not make a newer one's call */
+    bool pending = false;
+} gLateFocus;
+
+/**
+ * Thread for one late focus: waits until the search has settled, then makes the call unless it's not wanted any more.
+ * @param device the back camera; only used while the focus is pending
+ * @param number of this focus
+ */
+static void late_focus(struct camera_device *device, unsigned number)
+{
+    std::unique_lock<std::mutex> lock(gLateFocus.lock);
+    const int64_t began = now_ms();
+    while (gLateFocus.pending && gLateFocus.number == number && now_ms() - began < FOCUS_WAIT_MS &&
+            property_get_bool(FOCUS_BUSY_PROP, false))
+        gLateFocus.cond.wait_for(lock, std::chrono::milliseconds(15));
+    if (!gLateFocus.pending || gLateFocus.number != number)
+        return;
+    ALOGI("focus after %d ms", (int)(now_ms() - began));
+    VENDOR_CALL(device, auto_focus);
+    gLateFocus.pending = false;
+    gLateFocus.cond.notify_all();
+}
+
+/**
+ * Forget a late focus. When this returns, its call has been made or never will be.
+ */
+static void drop_late_focus()
+{
+    std::lock_guard<std::mutex> lock(gLateFocus.lock);
+    if (gLateFocus.pending)
+        ALOGI("the waiting focus isn't needed any more");
+    gLateFocus.pending = false;
+    gLateFocus.cond.notify_all();
+}
+
+/**
+ * Before a photo: wait until a late focus has been called, if there is one.
+ */
+static void finish_late_focus()
+{
+    std::unique_lock<std::mutex> lock(gLateFocus.lock);
+    gLateFocus.cond.wait_for(lock, std::chrono::milliseconds(2 * FOCUS_WAIT_MS), [] { return !gLateFocus.pending; });
+}
+
 /**
  * If the app has switched the flash on or off, change between a series and one picture for the next photo at once. Else
  * that would hold up the first tap or photo after it.
@@ -2164,6 +2218,8 @@ void camera_stop_preview(struct camera_device * device)
     if(!device)
         return;
 
+    if (CAMERA_ID(device) == 0)
+        drop_late_focus();
     VENDOR_CALL(device, stop_preview);
     if (CAMERA_ID(device) == 0)
         gSteadyOn = gFocusing = false;
@@ -2255,14 +2311,25 @@ void camera_release_recording_frame(struct camera_device * device,
 }
 
 /**
+ * Is the autofocus, while it follows the scene for photos, just looking for the sharpest place?
+ * @param device camera
+ * @return true if so
+ */
+static bool focus_searches(struct camera_device *device)
+{
+    return CAMERA_ID(device) == 0 && fixed_set_params && fixed_set_params[0] &&
+            strstr(fixed_set_params[0], "focus-mode=continuous") && !strstr(fixed_set_params[0], "recording-hint=true") &&
+            property_get_bool(FOCUS_BUSY_PROP, false);
+}
+
+/**
  * Before a photo: if the autofocus is just looking for the sharpest place, give it the time to get there. The
  * camera program would stop the lens in the middle of it.
  * @param device camera
  */
 static void let_focus_settle(struct camera_device *device)
 {
-    if (CAMERA_ID(device) != 0 || !fixed_set_params || !fixed_set_params[0] ||
-            !strstr(fixed_set_params[0], "focus-mode=continuous") || strstr(fixed_set_params[0], "recording-hint=true"))
+    if (!focus_searches(device))
         return;
     int waited = 0;
     while (waited < FOCUS_WAIT_MS && property_get_bool(FOCUS_BUSY_PROP, false)) {
@@ -2292,8 +2359,14 @@ int camera_auto_focus(struct camera_device * device)
             set_burst(device, smart_wanted(&frames));
         gFocusing = true;
         gFocusBegan = now_ms();
+        drop_late_focus();
+        if (focus_searches(device)) {
+            std::lock_guard<std::mutex> lock(gLateFocus.lock);
+            gLateFocus.pending = true;
+            std::thread(late_focus, device, ++gLateFocus.number).detach();
+            return 0;
+        }
     }
-    let_focus_settle(device);
     return VENDOR_CALL(device, auto_focus);
 }
 
@@ -2316,6 +2389,7 @@ int camera_cancel_auto_focus(struct camera_device * device)
             return 0;
         }
         gFocusing = false;
+        drop_late_focus();
     }
     return VENDOR_CALL(device, cancel_auto_focus);
 }
@@ -2331,6 +2405,8 @@ int camera_take_picture(struct camera_device * device)
     /* If the app has the focus held, the search has ended, and there was a wait before that. */
     if (!gFocusing)
         let_focus_settle(device);
+    else if (CAMERA_ID(device) == 0)
+        finish_late_focus();
     int id = CAMERA_ID(device);
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
@@ -2402,6 +2478,7 @@ int camera_set_parameters(struct camera_device * device, const char *params)
              */
             Quiet quiet;
             if (quiet.ok()) {
+                drop_late_focus();
                 VENDOR_CALL(device, stop_preview);
                 gSteadyOn = gFocusing = false;
                 int ret = send_parameters(device, camera_fixup_setparams(device, params, want), true);
@@ -2483,6 +2560,8 @@ void camera_release(struct camera_device * device)
     shot_disarm();
     shot_join_worker();
     photo_nr_join();
+    if (CAMERA_ID(device) == 0)
+        drop_late_focus();
     VENDOR_CALL(device, release);
 }
 
