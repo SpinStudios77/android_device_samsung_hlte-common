@@ -188,6 +188,9 @@ static const char SHOT_MODE_NONE[] = "0";
 #define PHOTO_LAMPS 0.4
 #define LAMP_LIGHT_LEAST 5.0
 #define LAMP_LIGHT_MOST 14.0
+/* Up to the first it is daylight, from the second on only lamps, see by_daylight(). */
+#define DAY_LIGHT_MOST 4.5
+#define LAMP_ALONE 9.0
 /* How bright lamps and skies get, see hdr::fuse(): the HDR mode is there to hold them back. */
 #define HDR_PUNCH 0.0
 #define PHOTO_PUNCH 0.3
@@ -197,19 +200,6 @@ static const char SCENE_MODE_NIGHT[] = "night";
 /* Multi-frame still capture modes, chosen by the app through the scene mode; SHOT_SMART by the wrapper, see STEADY_PROP. */
 enum ShotMode { SHOT_NORMAL = 0, SHOT_HDR, SHOT_NIGHT, SHOT_SMART };
 static const char *const SHOT_NAME[] = { "Photo", "HDR", "Night", "Smart" };
-/*
- * What each kind of photo of the back camera looks like, see hdr::fuse(). A normal one is natural: dark places stay darker, and
- * a window by day may be white. HDR shows everything, from the garden in the shade to the clouds. Night is for dark places
- * and makes them brighter. open/hold: how much the exposure of dark and of bright areas is evened out; exposure: of the
- * whole picture; lift: of the last dark spots, see hdr::nightToneMap().
- */
-static const struct { double open, hold, exposure, lift; } LOOK[] = {
-    { 0.15, 0.5, 0.92, 0.8 }, { 0.5, 1.0, 0.92, 0.7 }, { 0.4, 0.8, 1.25, 1.6 }, { 0.15, 0.5, 0.92, 0.8 },
-};
-/* With a high sensitivity noise is all there is in the darkest areas: at ISO OPEN_NONE they are opened by OPEN_LEAST of that. */
-#define OPEN_ALL 200.0
-#define OPEN_NONE 1000.0
-#define OPEN_LEAST 0.2
 static ShotMode gShotMode[2] = { SHOT_NORMAL, SHOT_NORMAL };
 
 /*
@@ -232,6 +222,11 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define FRONT_F_NUMBER 245
 /* How long to wait for the next frame before merging what came. */
 #define SHOT_FRAME_WAIT_MS 2000
+/*
+ * Apps ask for JPEG quality 100. That is twice as large as with 95, and nobody sees a difference. Android's camera library writes
+ * each photo several times until it's saved, 1.7 s for 8 MB, and the camera app doesn't react to buttons meanwhile.
+ */
+#define QUALITY_MOST 95
 
 /*
  * Noise reduction (HdrFusion denoiseLuma + smoothChroma) of regular photos and
@@ -254,6 +249,21 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
 #define HDR_CHROMA_RADIUS 4
 #define SMART_CHROMA_RADIUS 4
 #define NR_CHROMA_SIGMA 12.0
+/*
+ * What each kind of photo of the back camera looks like, see hdr::fuse(). A normal one is natural: dark places stay darker, and
+ * a window by day may be white. HDR shows everything, from the garden in the shade to the clouds. Night is for dark places
+ * and makes them brighter. open/hold: how much the exposure of dark and of bright areas is evened out; exposure: of the
+ * whole picture; lift: of the last dark spots, see hdr::nightToneMap(); noise/chroma: how strongly the noise is filtered, in the
+ * brightness and in the colours.
+ */
+static const struct { double open, hold, exposure, lift, noise; int chroma; } LOOK[] = {
+    { 0.1, 0.5, 0.74, 0.5, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS }, { 0.5, 1.0, 0.88, 0.7, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
+    { 0.4, 0.8, 1.15, 1.4, 2.6, 8 }, { 0.1, 0.5, 0.74, 0.5, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
+};
+/* With a high sensitivity noise is all there is in the darkest areas: at ISO OPEN_NONE they are opened by OPEN_LEAST of that. */
+#define OPEN_ALL 200.0
+#define OPEN_NONE 1000.0
+#define OPEN_LEAST 0.2
 /* Smallest picture that gets it (all front camera photo sizes from 1280x720 up). */
 #define PHOTO_NR_MIN_PIXELS (1280 * 720)
 #define PHOTO_NR_PROP "persist.vendor.camera.photo_nr"
@@ -1181,11 +1191,11 @@ static bool shot_next_frame(hdr::Frame *f)
 }
 
 /*
- * Brief: how much of the orange of lamps a photo should lose, by how dark the scene is.
+ * Brief: how much exposure the photo took: the less light, the more. See LAMP_LIGHT_LEAST.
  * Params: vendor - the HAL's camera, still open.
- * Returns: the strength for hdr::coolLamps(), 0 to PHOTO_LAMPS.
+ * Returns: ISO times seconds, 0 if it isn't known.
  */
-static double lamp_strength(camera_device_t *vendor)
+static double exposure_taken(camera_device_t *vendor)
 {
     char *now = vendor ? vendor->ops->get_parameters(vendor) : nullptr;
     if (!now)
@@ -1194,10 +1204,27 @@ static double lamp_strength(camera_device_t *vendor)
     params.unflatten(android::String8(now));
     vendor->ops->put_parameters(vendor, now);
     const int iso = params.getInt("exif_iso"), shutter = params.getInt("exif_exptime");
-    if (iso <= 0 || shutter <= 0)
-        return 0;
-    const double light = (double)iso / shutter;
-    return PHOTO_LAMPS * std::max(0.0, std::min(1.0, (light - LAMP_LIGHT_LEAST) / (LAMP_LIGHT_MOST - LAMP_LIGHT_LEAST)));
+    return iso > 0 && shutter > 0 ? (double)iso / shutter : 0;
+}
+
+/*
+ * Brief: how much of the orange of lamps a photo should lose, by how dark the scene is.
+ * Params: vendor - the HAL's camera, still open.
+ * Returns: the strength for hdr::coolLamps(), 0 to PHOTO_LAMPS.
+ */
+static double lamp_strength(camera_device_t *vendor)
+{
+    return PHOTO_LAMPS * std::max(0.0, std::min(1.0, (exposure_taken(vendor) - LAMP_LIGHT_LEAST) / (LAMP_LIGHT_MOST - LAMP_LIGHT_LEAST)));
+}
+
+/*
+ * Brief: whether a photo was taken by daylight, for hdr::fuse().
+ * Params: vendor - the HAL's camera, still open.
+ * Returns: 1 = outside by day, 0 = by the light of lamps.
+ */
+static double by_daylight(camera_device_t *vendor)
+{
+    return 1 - std::max(0.0, std::min(1.0, (exposure_taken(vendor) - DAY_LIGHT_MOST) / (LAMP_ALONE - DAY_LIGHT_MOST)));
 }
 
 /*
@@ -1442,7 +1469,7 @@ static void shot_worker()
             const double noisy = std::min(1.0, std::max(0.0, log(std::max(shot_iso(vendor), 1) / OPEN_ALL) / log(OPEN_NONE / OPEN_ALL)));
             hdr::fuse(all, count, dx, dy, &result, &info, 0, mode == SHOT_HDR ? HDR_PUNCH : PHOTO_PUNCH, BRIGHT_SHARE,
                       deep ? &deepest : nullptr, dx[0] + deepX, dy[0] + deepY, LOOK[mode].open * (1 - (1 - OPEN_LEAST) * noisy),
-                      LOOK[mode].hold, LOOK[mode].exposure);
+                      LOOK[mode].hold, LOOK[mode].exposure, by_daylight(vendor));
         } else if (used > 1) {
             info.gain = hdr::balance(&result, LOOK[mode].exposure);
         }
@@ -1453,8 +1480,8 @@ static void shot_worker()
         const double noise = used > 0 ? hdr::estimateNoise(result) : 0;
         const int iso = shot_iso(vendor);
         if (used > 0) {
-            hdr::denoiseLuma(&result, PHOTO_NR_STRENGTH, iso);
-            hdr::smoothChroma(&result, SMART_CHROMA_RADIUS, NR_CHROMA_SIGMA, iso);
+            hdr::denoiseLuma(&result, LOOK[mode].noise, iso);
+            hdr::smoothChroma(&result, LOOK[mode].chroma, NR_CHROMA_SIGMA, iso);
             hdr::neutralizeCast(&result, PHOTO_WHITE_BALANCE, nullptr, nullptr, camera != 0);
             if (camera == 0)
                 hdr::coolLamps(&result, lamp_strength(vendor));
@@ -1560,7 +1587,7 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.frames.clear();
     gShot.width = width;
     gShot.height = height;
-    gShot.quality = quality > 0 ? quality : 95;
+    gShot.quality = quality > 0 ? std::min(quality, QUALITY_MOST) : QUALITY_MOST;
     gShot.rotation = rotation > 0 ? rotation : 0;
     ALOGI("%s: capture armed, %d frames, %dx%d, quality %d, rotation %d",
           SHOT_NAME[mode], gShot.expected, width, height,
@@ -1660,7 +1687,7 @@ static void photo_nr_arm(int id)
     const int quality = params.getInt(CameraParameters::KEY_JPEG_QUALITY);
     std::lock_guard<std::mutex> lock(gPhotoNr.lock);
     gPhotoNr.pending = !video && property_get_bool(PHOTO_NR_PROP, true);
-    gPhotoNr.quality = quality > 0 ? quality : 95;
+    gPhotoNr.quality = quality > 0 ? std::min(quality, QUALITY_MOST) : QUALITY_MOST;
     gPhotoNr.front = id != 0;
 }
 

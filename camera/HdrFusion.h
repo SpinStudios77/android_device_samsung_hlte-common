@@ -290,7 +290,8 @@ void align(const Frame *frames, int count, int ref, int *dx, int *dy);
  *         frames[0], for windows and lamps that are white in that one, too; deepX/deepY - its offsets;
  *         open/hold - every area gets its own exposure, as if somebody held back the sky and gave the ground more light:
  *         how much the brightness of dark and of bright areas is evened out, 0 = not at all, 1 = dark ones all alike,
- *         bright ones as much as it takes to show them; exposure - of the whole picture, 1 = the usual.
+ *         bright ones as much as it takes to show them; exposure - of the whole picture, 1 = the usual; day - 1 by
+ *         daylight, 0 by the light of lamps: those keep their soft light, unless there is a window by day.
  * Returns: nothing.
  */
 struct FuseInfo {
@@ -303,7 +304,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
           double lift = 0,
           double punch = 0.3, double most = 1,
           const Frame *deepest = nullptr, int deepX = 0, int deepY = 0,
-          double open = 0, double hold = 1, double exposure = 1);
+          double open = 0, double hold = 1, double exposure = 1, double day = 1);
 
 /*
  * Brief: give a picture that needs no merging the overall brightness that fuse() would give it.

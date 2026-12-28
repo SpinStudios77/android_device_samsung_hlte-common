@@ -164,6 +164,8 @@ const int CRISP = 44, CRISP_MOST = 40;
 const double CRISP_NOISE = 0.8;
 /* Dark dots: the ring around one may differ by DOT_EVEN times the noise, see dotsRow(). */
 const double DOT_EVEN = 4.5;
+/* From this sensitivity on the dots are looked for twice, and bright ones as well. */
+const int DOTS_ISO = 1200;
 /*
  * Large colour patches (see smoothPatches): chroma samples per side of a block, filter radius in
  * blocks, passes, and the differences in luma and colour at which two areas stop sharing.
@@ -210,6 +212,16 @@ const int AREA_STEPS = 16, AREA_WHITE = 128;    /* areas are counted in 1/AREA_S
 const int AREA_PASSES = 5;                      /* how far an area reaches, see areaLight() */
 /* Where even the darkest picture has more than this, there is nothing left to show: up to GONE_ALL it fades to white. */
 const int GONE_FROM = 234, GONE_ALL = 250;
+/*
+ * That is for daylight. The light of a lamp on a wall has to fade away softly, and a lamp has to shine: they get the curve. The
+ * caller knows which of the two it is by the exposure. By lamp light, too, a window by day is held back: it is WINDOW_LEAST stops
+ * brighter than white, all of it counts from WINDOW_MOST on. Lamps on walls have two or three.
+ */
+const double WINDOW_LEAST = 3.7, WINDOW_MOST = 4.8;
+/* The much darker picture is used if at least that much of it counts. */
+const double DEEP_NEEDED = 0.35;
+/* The much darker picture is chance where it is nearly black itself: it counts from PALE_NONE on, fully from PALE_ALL on. */
+const int PALE_NONE = 10, PALE_ALL = 40;
 const double AREA_BLOWN = 0.004;                /* that share of the areas may be brighter than AREA_TOP */
 const double AREA_EDGE = 14;                    /* two places that differ by about that much are not the same area */
 const double HDR_BLOWN = 0.004;
@@ -884,10 +896,11 @@ double noiseShare(int iso) {
  * Brief: remove large faint colour patches: means of blocks of chroma samples are smoothed among
  *        blocks of similar brightness and colour, and what that changes is added to the
  *        samples, smoothly enlarged. Real differences in colour are stronger, so they stay.
- * Params: img - the image, changed in place; much - how noisy it is, 0 to 1, see noisiness().
+ * Params: img - the image, changed in place; much - how noisy it is, 0 to 1, see noisiness(); night - at night: over
+ *         twice the distance, and differences twice as large.
  * Returns: nothing.
  */
-void smoothPatches(Frame *img, double much) {
+void smoothPatches(Frame *img, double much, bool night) {
     const int w = img->width, cw = w / 2, ch = img->height / 2;
     const int bw = cw / PATCH_BLOCK, bh = ch / PATCH_BLOCK;
     if (bw < 2 * PATCH_RADIUS || bh < 2 * PATCH_RADIUS)
@@ -918,10 +931,10 @@ void smoothPatches(Frame *img, double much) {
     };
     const double least = COLOUR_CLEAN + (1 - COLOUR_CLEAN) * much, calm = CALM + (CALM_NOISY - CALM) * much;
     const double wl = wide(PATCH_LUMA, noiseOf(sum[0].data(), bw, bh, 64 * 255, calm) / 64);
-    const double wc = wide(least * PATCH_COLOUR, std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255, calm), noiseOf(sum[2].data(), bw, bh, 16 * 255, calm)) / 16);
+    const double wc = wide(least * (night ? 2 * PATCH_COLOUR : PATCH_COLOUR), std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255, calm), noiseOf(sum[2].data(), bw, bh, 16 * 255, calm)) / 16);
     /* Weight by difference: Tukey's biweight, which is 0 at sqrt(5) times the value where a Gaussian's slope is steepest. */
     const float luma = (float)(1 / (5 * wl * wl)), colour = (float)(1 / (5 * wc * wc));
-    for (int pass = 0; pass < 2 * PATCH_PASSES; pass++) {
+    for (int pass = 0; pass < 2 * (night ? 2 * PATCH_PASSES : PATCH_PASSES); pass++) {
         /* even passes along the rows, odd ones down the columns */
         const bool down = pass & 1;
         const Buffer<float> *src = down ? tmp : now;
@@ -1034,7 +1047,7 @@ void smoothChroma(Frame *img, int radius, double sigma, int iso) {
             }
         }
     });
-    smoothPatches(img, much);
+    smoothPatches(img, much, radius > 6);
 }
 
 namespace {
@@ -1708,7 +1721,19 @@ void denoiseLuma(Frame *img, double strength, int iso) {
         /* First the dark dots, before anything spreads them. */
         uint8_t even[64];
         for (int i = 0; i < 64; i++)
-            even[i] = (uint8_t)clampi((int)lround(DOT_EVEN * noise.at(4 * i + 2)), 2, 24);
+            even[i] = (uint8_t)clampi((int)lround(DOT_EVEN * std::max(1.0, strength / 1.5) * noise.at(4 * i + 2)), 2, 24);
+        /* At night there are so many that they hide each other, and bright ones, too: those are dark in the negative. */
+        const int rounds = strength > 2 || iso >= DOTS_ISO ? 4 : 1;
+        auto negative = [&] {
+            std::reverse(even, even + 64);
+            parallelFor((int)(img->y.size() / 4096 + 1), [&](int a, int b) {
+                const size_t end = std::min(img->y.size(), (size_t)b * 4096);
+                uint8_t *p = img->y.data();
+                for (size_t i = (size_t)a * 4096; i < end; i++)
+                    p[i] = 255 - p[i];
+            }, 64);
+        };
+        for (int round = 0; round < rounds; round++) {
         parallelFor(h, [&](int y0, int y1) {
             Buffer<uint8_t> pad(7 * (size_t)(w + 6));
             uint8_t *r[7];
@@ -1727,9 +1752,14 @@ void denoiseLuma(Frame *img, double strength, int iso) {
                 std::rotate(r, r + 1, r + 7);
             }
         });
-        if (h < img->height)
-            out.insert(out.end(), img->y.begin() + (size_t)w * h, img->y.end());
+        if (h < img->height) {
+            out.resize(img->y.size());
+            memcpy(&out[(size_t)w * h], &img->y[(size_t)w * h], (size_t)(img->height - h) * w);
+        }
         img->y.swap(out);
+        if (rounds > 1)
+            negative();     /* an even number of times */
+        }
     }
     Buffer<uint16_t> l1, l2, l3, f1, f2, f3, m1, m2;
     downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
@@ -2364,6 +2394,113 @@ Buffer<uint8_t> areaLight(const Buffer<uint8_t> &map, int lw, int lh, int passes
     return base;
 }
 
+/*
+ * The light of a dark picture, row by row. Lamps flicker 100 times a second, LEDs down to nothing. A normal picture takes long
+ * enough to even that out, but in one of 1/250 s and less each row of the sensor catches another moment: bright and dark
+ * stripes, a few of them over the picture, that would be taken for shadows and things in front of the light.
+ */
+class RowLight {
+  public:
+    static const int BAND = 64;                 /* rows that are measured together; a stripe is about 1000 rows wide */
+    static const int STEPS = 48, SIDE = 96;     /* factors in 1/STEPS stops, SIDE of them down and up: two stops */
+
+    /*
+     * Brief: compare a dark picture with a brighter one, for each band of rows where neither is clipped or black.
+     * Params: f - the dark one, light - its light as measured for the whole picture; dx/dy - its shift against ref; ref - the
+     *         brighter one, refLight - gives the packed light of a value in a row of it; from/to - values of ref that count;
+     *         least - the lowest value of f that does; what is darker, though it should not be, makes the band unsure.
+     */
+    template <typename R> void measure(const Frame &f, const uint16_t *light, int dx, int dy, const Frame &ref, const R &refLight, int from, int to, int least) {
+        const int w = f.width, h = f.height, bands = (h + BAND - 1) / BAND;
+        std::vector<float> ratio(bands, 0);
+        std::vector<int> count(bands, 0);
+        mSure.assign(bands, 1);
+        parallelFor(bands, [&](int first, int last) {
+            for (int b = first; b < last; b++) {
+                uint32_t hist[8 * STEPS] = {}, all = 0, lost = 0;
+                for (int y = b * BAND + 2; y < std::min(h, (b + 1) * BAND); y += 5) {
+                    const int ry = y - dy;
+                    if (ry < 0 || ry >= h)
+                        continue;
+                    const uint8_t *p = &f.y[(size_t)y * w], *r = &ref.y[(size_t)ry * w];
+                    const uint16_t *const own = refLight(ry);
+                    for (int x = std::max(8, 8 + dx); x < std::min(w - 8, w - 8 + dx); x += 7) {
+                        const int v = r[x - dx];
+                        if (v < from || v > to)
+                            continue;
+                        const double wanted = unpack(own[v]);
+                        if (p[x] < least) {
+                            lost += wanted > 3 * unpack(light[least]);
+                            continue;
+                        }
+                        const int k = (int)lrint(4 * STEPS + STEPS * log2(wanted / std::max(1e-5, unpack(light[p[x]]))));
+                        hist[clampi(k, 0, 8 * STEPS - 1)]++;
+                        all++;
+                    }
+                }
+                if (all + lost < 120)
+                    continue;
+                mSure[b] = std::min(1.0f, std::max(0.0f, (all / (float)(all + lost) - 0.5f) / 0.3f));
+                if (all < 60)
+                    continue;
+                uint32_t sum = 0;
+                int k = 0;
+                while (k < 8 * STEPS - 1 && sum + hist[k] < all / 2)
+                    sum += hist[k++];
+                ratio[b] = (float)(k - 4 * STEPS);
+                count[b] = 1;
+            }
+        }, 4);
+        /* Bands that show nothing get what is next to them. */
+        int last = -1;
+        for (int b = 0; b < bands; b++) {
+            if (!count[b])
+                continue;
+            for (int j = last + 1; j < b; j++)
+                ratio[j] = last < 0 ? ratio[b] : ratio[last] + (ratio[b] - ratio[last]) * (j - last) / (b - last);
+            last = b;
+        }
+        for (int j = last + 1; j < bands; j++)
+            ratio[j] = last < 0 ? 0 : ratio[last];
+        std::vector<float> even(ratio);
+        for (int b = 0; b < bands; b++)
+            even[b] = (ratio[std::max(0, b - 1)] + 2 * ratio[b] + ratio[std::min(bands - 1, b + 1)]) / 4;
+        float low = 1e9f, high = -1e9f;
+        for (float r : even) {
+            low = std::min(low, r);
+            high = std::max(high, r);
+        }
+        mFlickers = high - low > STEPS / 10.0f;     /* less than that is chance */
+        mRow.assign(h, SIDE);
+        if (mFlickers)
+            for (int y = 0; y < h; y++) {
+                const float p = std::min(std::max((y - BAND / 2) / (float)BAND, 0.0f), bands - 1.0f);
+                const int b = std::min((int)p, std::max(0, bands - 2));
+                const float r = even[b] + (even[std::min(b + 1, bands - 1)] - even[b]) * (p - b);
+                mRow[y] = (uint8_t)clampi((int)lroundf(r) + SIDE, 0, 2 * SIDE);
+            }
+        mTable.resize((size_t)(2 * SIDE + 1) * 256);
+        for (int k = 0; k <= 2 * SIDE; k++) {
+            const double factor = exp2((k - SIDE) / (double)STEPS);
+            for (int v = 0; v < 256; v++)
+                mTable[(size_t)k * 256 + v] = k == SIDE ? light[v] : pack(unpack(light[v]) * factor);
+        }
+    }
+
+    /* Brief: the packed light of each value in a row. Params: y - row of the dark picture. Returns: 256 numbers. */
+    const uint16_t *row(int y) const { return &mTable[(size_t)mRow[clampi(y, 0, (int)mRow.size() - 1)] * 256]; }
+    /* Brief: how far a row can be believed. Params: y - row of the dark picture. Returns: 0 = not at all, to 256. */
+    int sure(int y) const { return mFlickers ? (int)(256 * mSure[clampi(y, 0, (int)mRow.size() - 1) / BAND]) : 256; }
+    /* Returns whether there are stripes. */
+    bool flickers() const { return mFlickers; }
+
+  private:
+    bool mFlickers = false;
+    std::vector<uint8_t> mRow;      /* factor of each row, SIDE = 1 */
+    std::vector<float> mSure;       /* per band */
+    std::vector<uint16_t> mTable;   /* for each factor the light of 256 values */
+};
+
 /* The exposure each area gets, by its brightness; see AREA_HIGH. */
 class AreaExposure {
   public:
@@ -2399,7 +2536,7 @@ class AreaExposure {
 }  // namespace
 
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info, double lift, double punch, double most,
-          const Frame *deepest, int deepX, int deepY, double open, double hold, double exposure) {
+          const Frame *deepest, int deepX, int deepY, double open, double hold, double exposure, double day) {
     const int w = frames[0].width, h = frames[0].height;
     const int cw = w / 2, ch = h / 2;
     out->width = w;
@@ -2460,6 +2597,10 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         fitExposure(*deepest, deepX - dx[0], deepY - dy[0], frames[0], 8.0, light[3], darkFactor, darkOffset);
     for (int v = 0; v < 256; v++)
         light[1][v] = (uint16_t)lround(LIGHT * toLight(v));
+    RowLight darkLight, deepLight;
+    darkLight.measure(frames[0], light[0], dx[0], dy[0], frames[1], [&](int) { return light[1]; }, 60, 225, 14);
+    if (deepest)
+        deepLight.measure(*deepest, light[3], deepX - dx[0], deepY - dy[0], frames[0], [&](int y) { return darkLight.row(y); }, 60, 225, 8);
 
     /*
      * The bright frame took longer. If the hand moved meanwhile it is blurred, and must not soften the dark
@@ -2526,7 +2667,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         movedLuma(frames[i], dx[i], dy[i], &low);
         size_t gaps = 0;
         for (size_t j = 0; j < ln; j++) {
-            const int r = light[1][guide[j]], e = light[i][low[j]];
+            const int r = light[1][guide[j]], e = i ? light[i][low[j]] : darkLight.row((int)(j / lw) * LOW + LOW / 2 + dy[0])[low[j]];
             const int noise = LIGHT / 100;  /* and rounding, in the dark */
             const bool clipped = peaks[j] >= RESP_REF_MAX;
             gap[j] = clipped && low[j] < 250 && e < GAP_LIGHT * r;
@@ -2599,9 +2740,9 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         int e = light[1][v];
         if (v >= 225) {
             const int d = frames[0].y[(size_t)clampi(y + dy[0], 0, h - 1) * w + clampi(x + dx[0], 0, w - 1)];
-            e = std::max(e, (int)light[0][d]);
-            if (deepest && d >= DEEP_TO)
-                e = std::max(e, (int)light[3][deepest->y[(size_t)clampi(y + deepY, 0, h - 1) * w + clampi(x + deepX, 0, w - 1)]]);
+            e = std::max(e, (int)darkLight.row(y + dy[0])[d]);
+            if (deepest && d >= DEEP_TO && deepLight.sure(y + deepY) > 128)
+                e = std::max(e, (int)deepLight.row(y + deepY)[deepest->y[(size_t)clampi(y + deepY, 0, h - 1) * w + clampi(x + deepX, 0, w - 1)]]);
         }
         return e;
     };
@@ -2633,7 +2774,13 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     };
     /* The sky is taken care of area by area, so only what is usual counts for the whole picture. */
     const double gain = exposure * keyGain(areaBelow(blocks, 0.5), 0);
-    const AreaExposure areaGain(gain, areaBelow(areas, 1 - AREA_BLOWN), open, hold);
+    const double top = areaBelow(areas, 1 - AREA_BLOWN);
+    const double held = std::max(day, smooth(WINDOW_LEAST, WINDOW_MOST, log2(std::max(top * gain, 1e-3))));
+    const int whiten = (int)lround(256 * held);     /* only what was held back has to be brought back to white */
+    /* Lamps don't need the much darker picture, and it catches so little of their light that it would draw coloured rings. */
+    if (held < DEEP_NEEDED)
+        deepest = nullptr;
+    const AreaExposure areaGain(gain, top, open, hold * held);
 
     /* How bright the picture is then. */
     const int step = 16;
@@ -2766,14 +2913,16 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     u = m[2];
                     v = m[2] + cw;
                 }
-                mapRow(y0, light[i], w, level[2 * i]);
-                mapRow(y1, light[i], w, level[2 * i + 1]);
+                mapRow(y0, i ? light[i] : darkLight.row(2 * cy + dy[0]), w, level[2 * i]);
+                mapRow(y1, i ? light[i] : darkLight.row(2 * cy + 1 + dy[0]), w, level[2 * i + 1]);
                 halveRows(y0, y1, mean[i], cw);
                 ex[i] = { level[2 * i], level[2 * i + 1] };
                 cu[i] = u;
                 cv[i] = v;
             }
+            const uint16_t *const own0 = darkLight.row(2 * cy + dy[0]), *const own3 = deepest ? deepLight.row(2 * cy + deepY) : nullptr;
             if (deepest) {
+                const int believed = deepLight.sure(2 * cy + deepY);
                 shiftRow(&deepest->y[(size_t)clampi(2 * cy + deepY, 0, h - 1) * w], w, deepX, under.data());
                 shiftRow(&deepest->y[(size_t)clampi(2 * cy + 1 + deepY, 0, h - 1) * w], w, deepX, under.data() + w);
                 const size_t crow = (size_t)clampi(cy + deepY / 2, 0, ch - 1) * cw;
@@ -2782,23 +2931,24 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 for (int x = 0; x < cw; x++) {
                     const Rgb c = toRgb(mean[0][x], cu[0][x], cv[0][x]);
                     const int peak = std::max(std::max(c.r, c.g), c.b);
-                    int e[3] = { light[0][c.r], light[0][c.g], light[0][c.b] };
-                    if (peak > DEEP_FROM) {
+                    int e[3] = { own0[c.r], own0[c.g], own0[c.b] };
+                    if (peak > DEEP_FROM && believed) {
                         const uint8_t *a = under.data() + 2 * x, *b = a + w;
-                        const int part = std::min(256, 256 * (peak - DEEP_FROM) / (DEEP_TO - DEEP_FROM));
+                        const int seen = clampi(((a[0] + a[1] + b[0] + b[1] + 2) / 4 - PALE_NONE) * 256 / (PALE_ALL - PALE_NONE), 0, 256);
+                        const int part = (std::min(256, 256 * (peak - DEEP_FROM) / (DEEP_TO - DEEP_FROM)) * believed >> 8) * seen >> 8;
                         const Rgb d = toRgb((a[0] + a[1] + b[0] + b[1] + 2) >> 2, under[2 * w + x], under[2 * w + cw + x]);
                         /* What is clipped has at least the light of the last value that isn't. At the edge of a lamp
                          * the much darker picture is already black, and only pixels that are bright themselves need it. */
-                        const auto least = [&](int own) { return (int)light[0][std::min(own, DEEP_TO)]; };
-                        const int q[3] = { std::max((int)light[3][d.r], least(c.r)), std::max((int)light[3][d.g], least(c.g)),
-                                           std::max((int)light[3][d.b], least(c.b)) };
+                        const auto least = [&](int own) { return (int)own0[std::min(own, DEEP_TO)]; };
+                        const int q[3] = { std::max((int)own3[d.r], least(c.r)), std::max((int)own3[d.g], least(c.g)),
+                                           std::max((int)own3[d.b], least(c.b)) };
                         for (int k = 0; k < 3; k++)
                             e[k] += (q[k] - e[k]) * part >> 8;
                         for (int k = 0; k < 4; k++) {
                             const int own = row[k >> 1][2 * x + (k & 1)];
                             const int much = std::min(part, clampi(256 * (own - DEEP_FROM + 40) / 60, 0, 256));
                             uint16_t &p = level[k >> 1][2 * x + (k & 1)];
-                            p = (uint16_t)(p + ((std::max((int)light[3][(k >> 1 ? b : a)[k & 1]], least(own)) - p) * much >> 8));
+                            p = (uint16_t)(p + ((std::max((int)own3[(k >> 1 ? b : a)[k & 1]], least(own)) - p) * much >> 8));
                         }
                     }
                     for (int k = 0; k < 3; k++)
@@ -2842,16 +2992,23 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
              */
             {
                 const uint8_t *const last = deepest ? under.data() : nullptr;
+                const int believed = deepest ? deepLight.sure(2 * cy + deepY) : 0;
+                /* How much of a colour is clipped, by the second strongest as well: a red lamp is not white. */
+                const auto clipped = [](const Rgb &c) {
+                    const int second = std::max(std::min(c.r, c.g), std::min(std::max(c.r, c.g), c.b));
+                    return clampi(((second + std::max(std::max(c.r, c.g), c.b) + 1) / 2 - GONE_FROM) * 256 / (GONE_ALL - GONE_FROM), 0, 256);
+                };
                 for (int x = 0; x < cw; x++) {
-                    int peak = mean[0][x];
-                    if (peak > 180) {
-                        const Rgb c = last ? toRgb((last[2 * x] + last[2 * x + 1] + last[w + 2 * x] + last[w + 2 * x + 1] + 2) >> 2, last[2 * w + x], last[2 * w + cw + x])
-                                           : toRgb(peak, cu[0][x], cv[0][x]);
-                        /* A second colour, not the strongest: a red lamp is not white. */
-                        peak = std::max(std::min(c.r, c.g), std::min(std::max(c.r, c.g), c.b));
-                        peak = (peak + std::max(std::max(c.r, c.g), c.b) + 1) >> 1;
+                    int part = 0;
+                    if (mean[0][x] > 150) {
+                        part = clipped(toRgb(mean[0][x], cu[0][x], cv[0][x]));
+                        if (last && believed && part) {
+                            const int own = (last[2 * x] + last[2 * x + 1] + last[w + 2 * x] + last[w + 2 * x + 1] + 2) >> 2;
+                            const int seen = clampi((own - PALE_NONE) * 256 / (PALE_ALL - PALE_NONE), 0, 256) * believed >> 8;
+                            part += (clipped(toRgb(own, last[2 * w + x], last[2 * w + cw + x])) - part) * seen >> 8;
+                        }
                     }
-                    gone[x] = (uint16_t)clampi((peak - GONE_FROM) * 256 / (GONE_ALL - GONE_FROM), 0, 256);
+                    gone[x] = (uint16_t)part;
                 }
                 const Distance far(cy);
                 uint16_t *p0 = level[6], *p1 = level[7];
@@ -2898,7 +3055,7 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                     for (uint16_t *p : { p0 + 2 * x, p0 + 2 * x + 1, p1 + 2 * x, p1 + 2 * x + 1 }) {
                         const int e = *p <= PACK_FROM ? *p : wide[*p >> 5];
                         const int q = (int)std::min<int64_t>((int64_t)e * f >> 12, PACK_FROM);
-                        *p = (uint16_t)(q + ((std::max(q, white) - q) * gone[x] >> 8));
+                        *p = (uint16_t)(q + ((std::max(q, white) - q) * (gone[x] * whiten >> 8) >> 8));
                     }
                 }
             }
@@ -2928,9 +3085,9 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                             e[q] += dark[3 * (size_t)x + q] * wd[x];
                     } else if (wd[x]) {
                         const Rgb d = toRgb(mean[0][x], cu[0][x], cv[0][x]);
-                        e[0] += light[0][d.r] * wd[x];
-                        e[1] += light[0][d.g] * wd[x];
-                        e[2] += light[0][d.b] * wd[x];
+                        e[0] += own0[d.r] * wd[x];
+                        e[1] += own0[d.g] * wd[x];
+                        e[2] += own0[d.b] * wd[x];
                     }
                     if (wb[x]) {
                         const Rgb b = toRgb(mean[2][x], cu[2][x], cv[2][x]);
