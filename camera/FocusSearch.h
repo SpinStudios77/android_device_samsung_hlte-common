@@ -207,6 +207,8 @@ private:
      * search before it, less than REAL_BEND plus REAL_NOISE times the jitter is taken for chance.
      */
     static constexpr float REAL_BEND = 0.045f, REAL_NOISE = 2;
+    /* If the values bend by less than that share of the last peak, it may be gone, or is, after a second look. */
+    static constexpr float DOUBT_BEND = 0.65f, LOST_BEND = 0.5f;
     /*
      * A sweep only ends before it has seen everything if the peak is that much higher than the lowest value, and if it
      * falls to STEEP of its height within three steps to each side: large blurry edges make humps that are far wider.
@@ -227,11 +229,6 @@ private:
     static constexpr float MOVED = 1.3f;
     /* A tapped place that is black gets that many seconds to become brighter; a focus is good for FRESH seconds. */
     static constexpr float BRIGHTEN = 0.6f, FRESH = 3;
-    /*
-     * After a tap the values cover only the place, PLACE_AREA of the picture. If it has at least HALF_AS_SHARP of the
-     * sharpness that this part of the whole picture had on average, the lens is right for it already.
-     */
-    static constexpr float PLACE_AREA = 0.028f, HALF_AS_SHARP = 0.5f;
     static const int ROUNDS = 3;            /* probe and climb at most that often */
     static const int SAMPLES = 64;
 
@@ -304,6 +301,7 @@ private:
         mRound = 0;
         mSwept = false;
         mQuick = false;
+        mDoubt = false;
     }
 
     /* Brief: forget the samples of the last search. Params: none. Returns: nothing. */
@@ -455,6 +453,7 @@ private:
     void settle(float p, bool found = true) {
         enter(SETTLE);
         mFound = found;
+        mBare = mBare && !found;
         if (!mSmall || found)
             mGood = found;
         go(p);
@@ -538,6 +537,7 @@ private:
         const bool weak = mView.light > 0 && (mView.light < DARK || mTop < WEAK);
         if (best < (weak ? DARK_PEAK : (mOnce ? 1.2f : 1.1f) + 2 * mNoise) * least || (count && far / count > (mOnce ? 0.88f : 0.92f) * best)) {
             /* Nothing to focus on. */
+            mBare = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
             settle(mGood ? mBefore : mFar + 12, false);
             return;
         }
@@ -584,6 +584,24 @@ private:
             /* How much sharper than here it would be at the peak, as far as the three values tell. */
             const float gain = fabsf(beside) < 1.3f * PROBE_STEP ? expf(bend / 2 * beside * beside / (PROBE_STEP * PROBE_STEP)) : side / here;
             if (gain < WORTH_IT + mNoise) {
+                /*
+                 * It only looked like a small change, but where there was a clear peak, all three values are nearly the
+                 * same now: something else is there, far from sharp. What is blurry and has strong edges can be as "sharp" as
+                 * something fine was. The values jitter, so that needs a second look.
+                 */
+                const bool known = !mOnce && !mBare && up > 0 && down > 0 && mBend > REAL_BEND;
+                if (known && !mDoubt && bend < fmaxf(DOUBT_BEND * mBend, REAL_BEND + mNoise)) {
+                    mDoubt = true;
+                    mDoubtBend = bend;
+                    mRound = 0;
+                    probe((float)mBase, 0);
+                    return;
+                }
+                if (known && mDoubt && (bend + mDoubtBend) / 2 < fmaxf(LOST_BEND * mBend, 0.8f * REAL_BEND)) {
+                    mSmall = false;
+                    sweep();
+                    return;
+                }
                 mPatience = fminf(LAST_LOOK, 2 * mPatience);
                 settle((float)mBase, mFound);
                 return;
@@ -595,15 +613,11 @@ private:
         const bool peaked = real && (here >= side * (1 - SAME) || fabsf(beside) < 1.3f * PROBE_STEP);
         const bool plain = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
         const bool alike = best < least * (PLAIN + 1.5f * mNoise) || (!real && here >= side * (1 - SAME));
-        const bool fine = mOnce && here > HALF_AS_SHARP * PLACE_AREA * mWhole;
-        if (!mSwept && alike && fine) {
-            settle((float)mBase);
-            return;
-        }
-        if (!mSwept && alike && (mSmall || (mGood && plain && !mOnce))) {
+        if (!mSwept && alike && (mSmall || (mGood && plain && mBare && !mOnce))) {
             /*
-             * Something plain: searching would only make the picture jump. Not after a tap: somebody wants it sharp, and the
-             * exposure control's coarse look doesn't tell a wall from cloth or small letters.
+             * Something plain where a search found nothing already: another one would only make the picture jump. The first
+             * one is needed, as the exposure control's coarse look doesn't tell a wall from cloth, small letters, or
+             * something near that is very blurry. After a tap it is always searched: somebody wants it sharp.
              */
             settle((float)mBase, false);
             return;
@@ -616,6 +630,7 @@ private:
         if (peaked || mRound >= ROUNDS || (mOnce && (mSwept || mRound > 1))) {
             if (!peaked && bend > BEND)     /* once: no second look, a good guess has to do */
                 p = mBase + (up > down ? 1.4f : -1.4f) * PROBE_STEP;
+            mBend = peaked ? fmaxf(0, bend) : 0;
             settle(p);
             return;
         }
@@ -684,8 +699,6 @@ private:
     /* Brief: stay until the scene has changed for a few pictures. Params: f - sharpness. Returns: nothing. */
     void onWatch(float f) {
         mSmooth += (f - mSmooth) * 0.25f;   /* single pictures jitter */
-        if (!mOnce)
-            mWhole = mFound ? mSmooth : 1e30f;
         const float r = mSmooth / mReference;
         if (mOnce || mRaw < NOTHING)
             return;
@@ -750,7 +763,10 @@ private:
     float mSearchLight = 0;                 /* the light when the search began */
     bool mDisturbed = false;                /* it has changed a lot since */
     int mAgain = 0;                         /* searches in a row that had to be done again because of that */
-    float mWhole = 1e30f;                   /* sharpness of the whole picture when it was last in focus, huge if it wasn't */
+    bool mDoubt = false;                    /* the peak may be gone: this is the second look */
+    float mDoubtBend = 0;                   /* how much the values bent at the first */
+    float mBend = 0;                        /* how much the values bent at the last peak, 0 if that isn't known */
+    bool mBare = false;                     /* the last full search saw something plain and found nothing there */
     bool mSmall = false;                    /* the search is for a small change */
     bool mQuick = false;                    /* it only has to look like one, see again() */
     float mCaution = FIRST_CHANGE;          /* seconds until a bigger change may start one */
