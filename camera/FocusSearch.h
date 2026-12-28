@@ -17,6 +17,10 @@
  * follows the sharpness (CLIMB) if one side is better. The whole range is only searched (SWEEP) when the camera
  * starts, where nearby positions look alike although there is something to see, and if the middle stays blurry while
  * everything around it is sharp: then something is close to the camera.
+ *
+ * It also remembers whether the lens is at a place that has been found sharp (mGood). If it isn't, everything nearby is
+ * equally blurry, and a look to both sides only finds the highest value of the noise. Then the whole range is
+ * searched, also for things that look plain or black.
  */
 class FocusSearch {
 public:
@@ -57,6 +61,8 @@ public:
      */
     void start(int far, int near, int lens, bool sweep, bool once = false) {
         range(far, near);
+        mGood = mGood && !sweep && lens == mLens && (mPhase == WATCH || mPhase == SETTLE);
+        mTries = 0;
         mLens = lens;
         for (int &h : mHistory)
             h = lens;
@@ -167,6 +173,9 @@ public:
     int lens() const { return mLens; }
     float sharpness() const { return mLast; }
     int sweeps() const { return mSweeps; }
+    /* Returns how much the values jitter, and whether the lens is at a place that was found sharp; for tests. */
+    float noise() const { return mNoise; }
+    bool good() const { return mGood; }
 
 private:
     static const int HISTORY = 8;
@@ -193,6 +202,18 @@ private:
     static constexpr float DARK_PEAK = 2;       /* a peak must be that much higher than the lowest value there, */
     static constexpr float WEAK = 4 * NOTHING;  /* and also where the sharpness is that low */
     static constexpr float BEND = 0.015f;   /* three values that bend more than that make a peak */
+    /*
+     * A real peak bends by about 0.19 between the three values of a probe, by 0.05 if there is little to see. Without a full
+     * search before it, less than REAL_BEND plus REAL_NOISE times the jitter is taken for chance.
+     */
+    static constexpr float REAL_BEND = 0.045f, REAL_NOISE = 2;
+    /*
+     * A sweep only ends before it has seen everything if the peak is that much higher than the lowest value, and if it
+     * falls to STEEP of its height within three steps to each side: large blurry edges make humps that are far wider.
+     */
+    static constexpr float CLEAR_PEAK = 1.8f, STEEP = 0.7f;
+    /* If nothing was found, it is tried again that often, later each time: things that look plain, others. */
+    static const int TRIES_PLAIN = 1, TRIES = 3;
     /*
      * After a search, small changes have to wait FIRST_LOOK seconds. If looking again doesn't make the picture sharper by
      * the factor WORTH_IT, the lens stays, and the next time it has to wait twice as long, up to LAST_LOOK. Else the picture
@@ -396,6 +417,21 @@ private:
     }
 
     /*
+     * Brief: whether the peak of a sweep is as narrow as the lens makes them.
+     * Params: p - where it is; best - its sharpness.
+     * Returns: true if the sharpness falls enough on each side that has been seen.
+     */
+    bool steep(float p, float best) const {
+        float side[2] = { 1e30f, 1e30f };
+        for (int i = 0; i < mCount; i++) {
+            const float d = mAt[i] - p;
+            if (fabsf(d) > 1.2f * mStep && fabsf(d) < 3.2f * mStep)
+                side[d > 0] = fminf(side[d > 0], mValue[i]);
+        }
+        return (side[0] > 1e29f || side[0] < STEEP * best) && (side[1] > 1e29f || side[1] < STEEP * best) && fminf(side[0], side[1]) < STEEP * best;
+    }
+
+    /*
      * Brief: look to both sides of a place.
      * Params: p - the place; f - sharpness there if known, else 0.
      * Returns: nothing.
@@ -419,6 +455,8 @@ private:
     void settle(float p, bool found = true) {
         enter(SETTLE);
         mFound = found;
+        if (!mSmall || found)
+            mGood = found;
         go(p);
         mSum = 0;
         mSeen = 0;
@@ -444,10 +482,11 @@ private:
         if (mRaw < NOTHING && (dark || mView.texture < 3 * PLAIN_TEXTURE)) {
             if (mOnce && !mSmall && mInPhase * mInterval < BRIGHTEN)
                 return;
-            settle(mNeedSweep ? mFar + 12 : mLens, false);
+            settle(mNeedSweep || !mGood ? mFar + 12 : mLens, false);
             return;
         }
-        if (mNeedSweep || close() || (mRaw < NOTHING && !(mOnce && mSmall)))    /* it can be seen, but it's blurry */
+        /* It can be seen, but it's blurry; or the lens was never right. */
+        if (mNeedSweep || close() || (mRaw < NOTHING && !(mOnce && mSmall)) || (!mGood && !mSmall))
             sweep();
         else
             probe((float)mLens, (f + mLast) / 2);
@@ -466,7 +505,8 @@ private:
         float best, least;
         float p = peak(&best, &least);
         const float now = mOnce ? f : mMiddle;
-        const bool passed = now < 0.7f * best && at > p + 1.5f * mStep;
+        const bool clear = best > CLEAR_PEAK * least && steep(p, best);
+        const bool passed = clear && now < 0.7f * best && at > p + 1.5f * mStep;
         if (!mRest) {
             /* A peak right at the beginning can be the background, so look on behind it. */
             const bool enough = passed && (mFrom == mLow ? now < 0.4f * best : p > mFrom + 0.5f * mStep);
@@ -481,7 +521,7 @@ private:
                 go((float)(mFrom - mStep));
                 return;
             }
-        } else if (at > mLow && !(now < 0.7f * best && at < p - 1.5f * mStep)) {
+        } else if (at > mLow && !(clear && now < 0.7f * best && at < p - 1.5f * mStep)) {
             go(mLens - mStep);
             return;
         }
@@ -496,9 +536,9 @@ private:
             }
         /* After a tap the lens is usually right already, and the brightness changes with the search. */
         const bool weak = mView.light > 0 && (mView.light < DARK || mTop < WEAK);
-        if (best < (weak ? DARK_PEAK : mOnce ? 1.2f : 1.1f) * least || (count && far / count > (mOnce ? 0.88f : 0.92f) * best)) {
+        if (best < (weak ? DARK_PEAK : (mOnce ? 1.2f : 1.1f) + 2 * mNoise) * least || (count && far / count > (mOnce ? 0.88f : 0.92f) * best)) {
             /* Nothing to focus on. */
-            settle(mReference > 0 || mOnce ? mBefore : mFar + 12, false);
+            settle(mGood ? mBefore : mFar + 12, false);
             return;
         }
         probe(p, 0);
@@ -550,17 +590,22 @@ private:
             }
             mPatience = FIRST_LOOK;
         }
-        const bool peaked = here >= side * (1 - SAME) || fabsf(beside) < 1.3f * PROBE_STEP;
+        /* Where nothing was searched before, noise also has a highest value. */
+        const bool real = mSwept || mRound > 1 || bend > REAL_BEND + REAL_NOISE * mNoise;
+        const bool peaked = real && (here >= side * (1 - SAME) || fabsf(beside) < 1.3f * PROBE_STEP);
         const bool plain = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
-        const bool alike = best < least * (PLAIN + 1.5f * mNoise);
+        const bool alike = best < least * (PLAIN + 1.5f * mNoise) || (!real && here >= side * (1 - SAME));
         const bool fine = mOnce && here > HALF_AS_SHARP * PLACE_AREA * mWhole;
         if (!mSwept && alike && fine) {
             settle((float)mBase);
             return;
         }
-        const bool black = mOnce && mView.light > 0 && mView.light < DARK;
-        if (!mSwept && alike && (plain || mSmall || black)) {
-            settle((float)mBase, false);    /* something plain: searching would only make the picture jump */
+        if (!mSwept && alike && (mSmall || (mGood && plain && !mOnce))) {
+            /*
+             * Something plain: searching would only make the picture jump. Not after a tap: somebody wants it sharp, and the
+             * exposure control's coarse look doesn't tell a wall from cloth or small letters.
+             */
+            settle((float)mBase, false);
             return;
         }
         if (!mSwept && alike) {
@@ -644,12 +689,20 @@ private:
         const float r = mSmooth / mReference;
         if (mOnce || mRaw < NOTHING)
             return;
+        /* Nothing was found, but maybe the picture moved at the wrong moment. */
+        const bool plain = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
+        if (!mGood && mTries < (plain ? TRIES_PLAIN : TRIES) && mInPhase * mInterval > FIRST_LOOK * (1 << mTries)) {
+            mTries++;
+            wait();
+            return;
+        }
         const float d = distance(mShape, mReferenceShape);
         const bool changed = r < 0.72f - mNoise || r > 1.4f + mNoise || d > 0.45f + mShapeNoise;
         mCalm = changed ? mCalm + 1 : 0;
         /* at once if it's another place */
         if ((mCalm >= 6 && mInPhase * mInterval > mCaution) || (mCalm >= 2 && d > 0.9f + mShapeNoise)) {
             mLooked = false;
+            mTries = 0;
             wait();
             return;
         }
@@ -680,6 +733,8 @@ private:
     int mStep = SWEEP_STEP;
     Phase mPhase = WAIT;
     bool mNeedSweep = false, mSwept = false, mOnce = false, mFound = false;
+    bool mGood = false;                     /* the lens is where the last search found something sharp */
+    int mTries = 0;                         /* watching: searches since nothing was found */
     int mSweeps = 0, mRound = 0, mBefore = 0;
     int mCalm = 0;                          /* pictures in a row: calm, changed or worse, depending on the phase */
     int mMoved = 0, mResting = 0;           /* watching: pictures in a row that differ a bit from the first, or are calm */
