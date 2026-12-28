@@ -330,4 +330,13 @@
     <!-- Weak end of Night Light's slider, in Kelvin. AOSP's 4082 K still takes 28 % of the blue away,
          5400 K takes 12 %. The strong end and all values in between stay as they are. -->
     <integer name="config_nightDisplayColorTemperatureMax">5400</integer>
+
+    <!-- Servers for the automatic date and time. The second and third are only asked if the ones
+         before can't be reached; without any of them only the time of the mobile network is left,
+         and some networks send a wrong one. -->
+    <string-array translatable="false" name="config_ntpServers">
+        <item>ntp://time.android.com</item>
+        <item>ntp://time.cloudflare.com</item>
+        <item>ntp://pool.ntp.org</item>
+    </string-array>
 </resources>
