@@ -44,6 +44,9 @@ function blob_fixup() {
             # only CameraParameters is used from it; libshim_camera provides that, and
             # the system library cannot be loaded from the sphal namespace
             "${PATCHELF_0_17_2}" --remove-needed libcamera_client.so "${2}"
+            # isCACEnabled() returns 0: the camera program can't correct colour fringes as fast as a series of
+            # pictures comes by day, loses two of them and hangs at the next start of the preview
+            printf '\x00' | dd of="${2}" bs=1 seek=$((0x1d60c)) conv=notrunc status=none
             ;;
         vendor/lib/libperipheral_client.so)
             "${PATCHELF_0_17_2}" --add-needed libshim_binder.so "${2}"
