@@ -19,9 +19,15 @@ $(call inherit-product, device/samsung/hlte-common/nfc/product.mk)
 
 PRODUCT_PACKAGES += \
     android.hardware.nfc@1.0-impl \
-    libpn547_fw \
-    nfc_nci.msm8974
+    android.hardware.nfc@1.0-service \
+    nfc_nci.pn547
 
+# The stock passthrough impl loads hw module "nfc_nci"; libhardware picks the variant from
+# ro.hardware.nfc_nci, so this selects nfc_nci.pn547.so.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.nfc_nci=pn547
+
+# libnfc-nci.conf is read by Android's NFC part, libnfc-nxp.conf by nfc_nci.pn547
 PRODUCT_COPY_FILES += \
     device/samsung/hlte-common/nfc/pn547/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
     device/samsung/hlte-common/nfc/pn547/libnfc-nxp.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nxp.conf
