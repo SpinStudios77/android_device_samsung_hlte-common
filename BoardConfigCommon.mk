@@ -59,6 +59,10 @@ BOARD_CUSTOM_BOOTIMG_MK := $(COMMON_PATH)/mkbootimg.mk
 # The N9005 bootloader needs QCDT v2 (Lineage 17.1 dt_image.mk always passed -2).
 BOARD_DTBTOOL_ARGS := -2
 TARGET_KERNEL_SOURCE := kernel/samsung/msm8974
+# The same source gives the same file: number and date of the build come from the last commit
+TARGET_KERNEL_ADDITIONAL_FLAGS := \
+    KBUILD_BUILD_VERSION=1 \
+    KBUILD_BUILD_TIMESTAMP="$(shell TZ=UTC git -C $(TARGET_KERNEL_SOURCE) log -1 --format=%cd --date=format-local:'%a %b %d %H:%M:%S UTC %Y')"
 TARGET_KERNEL_CLANG_COMPILE := false
 TARGET_KERNEL_VERSION := 3.4
 
