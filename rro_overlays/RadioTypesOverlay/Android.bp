@@ -1,0 +1,13 @@
+//
+// Copyright (C) 2026 The LineageOS Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Radio types of the Note 3 models without CDMA (hltekor, hltechn). As a runtime overlay, because
+// a normal one changes the framework, and then all apps are built again for each model.
+runtime_resource_overlay {
+    name: "RadioTypesOverlayHlteGsm",
+    sdk_version: "current",
+    vendor: true,
+}

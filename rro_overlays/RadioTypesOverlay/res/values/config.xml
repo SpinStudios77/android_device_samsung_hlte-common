@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Copyright (C) 2026 The LineageOS Project
+
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The radio types that the device supports, see config_radio_access_family in the framework -->
+    <string name="config_radio_access_family" translatable="false">GSM|WCDMA|LTE</string>
+</resources>
