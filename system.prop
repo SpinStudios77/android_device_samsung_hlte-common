@@ -1,13 +1,9 @@
 # Audio
-audio.offload.pcm.16bit.enable=true
-audio.offload.pcm.24bit.enable=true
 media.aac_51_output_enabled=true
-mm.enable.smoothstreaming=true
 persist.vendor.audio.fluence.speaker=true
 persist.vendor.audio.fluence.voicecall=true
 persist.vendor.audio.fluence.voicerec=false
 ro.vendor.audio.sdk.fluencetype=fluence
-tunnel.audio.encode=true
 vendor.audio.av.streaming.offload.enable=true
 vendor.audio.offload.gapless.enabled=true
 vendor.audio.offload.multiple.enabled=true
@@ -18,9 +14,6 @@ ro.config.media_vol_steps=25
 ro.config.vc_call_vol_steps=7
 ro.config.ring_vol_steps=15
 ro.config.alarm_vol_steps=15
-
-# Camera
-camera2.portability.force_api=1
 
 # Display: Night Light tinted in hardware (KCAL) by LiveDisplay, not with a SurfaceFlinger
 # color matrix, which HWC 1.5 can't apply (it forces GPU composition of every frame)
@@ -50,9 +43,6 @@ dalvik.vm.jitmaxsize=32m
 dalvik.vm.perfetto_hprof=false
 dalvik.vm.perfetto_javaheap=false
 
-# GPS
-persist.gps.qc_nlp_in_use=0
-ro.gps.agps_provider=1
 ro.qc.sdk.izat.premium_enabled=0
 ro.qc.sdk.izat.service_mask=0x0
 
@@ -68,13 +58,9 @@ persist.data.qmi.adb_logmask=0
 persist.radio.add_power_save=1
 vendor.rild.libpath=/system/vendor/lib/libsec-ril.so
 ro.ril.telephony.qan_resp_strings=6
-ro.telephony.mms_data_profile=5
 
 # Recovery
 ro.recovery.skip_ev_rel_input=true
-
-# Sensors
-debug.sensors=1
 
 # Off-mode charging: the charger uses its built-in health code (the same stock implementation as
 # our health HAL service) instead of looking the service up: on this 3.4 kernel hwservicemanager
