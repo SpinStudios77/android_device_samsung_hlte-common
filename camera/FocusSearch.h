@@ -249,6 +249,12 @@ private:
      * INSIDE_VALLEY from what is between them, and by INSIDE_FAR from the other side, of which there is little for things far away.
      */
     static constexpr float END_STEEP = 0.66f, END_WITHIN = 100, END_PART = 60, INSIDE_PEAK = 0.75f, INSIDE_VALLEY = 1.15f, INSIDE_FAR = 1.05f;
+    /*
+     * Something closer than the lens can reach has no peak, but it gets sharper only shortly before the closest end. There it is
+     * as good as it gets. The rise is even over the whole range (see above) if it's only the lens that enlarges the picture:
+     * then the last part has a third of it, for something close more than ONLY_NEAR. The rise has to be that much of the values.
+     */
+    static constexpr float ONLY_NEAR = 0.5f, NEAR_RISE = 0.15f;
     static const int ROUNDS = 3;            /* probe and climb at most that often */
     static const int SAMPLES = 64;
 
@@ -583,6 +589,27 @@ private:
         return best >= 0 && abs(mAt[best] - p) <= mStep ? mValue[best] : 0;
     }
 
+    /*
+     * Brief: whether a sweep saw something that is closer than the lens can reach, see ONLY_NEAR.
+     * Params: none.
+     * Returns: true if so.
+     */
+    bool beyond() const {
+        float sum[3] = { 0, 0, 0 };     /* the closest end, shortly before it, the far half */
+        int count[3] = { 0, 0, 0 };
+        for (int i = 0; i < mCount; i++) {
+            const int d = mHigh - mAt[i], part = d <= 22 ? 0 : d >= 40 && d <= 85 ? 1 : d >= 130 ? 2 : -1;
+            if (part >= 0) {
+                sum[part] += mValue[i];
+                count[part]++;
+            }
+        }
+        if (!count[0] || !count[1] || count[2] < 3)
+            return false;
+        const float end = sum[0] / count[0], before = sum[1] / count[1], rest = sum[2] / count[2];
+        return end - rest > (NEAR_RISE + 3 * mNoise) * rest && end - before > ONLY_NEAR * (end - rest);
+    }
+
     /* Brief: next step of a sweep. Params: f - sharpness; at - lens position of that picture. Returns: nothing. */
     void onSweep(float f, int at) {
         if (mInPhase <= DELAY) {    /* the pictures before the lens arrived */
@@ -629,6 +656,10 @@ private:
         const bool weak = mView.light > 0 && (mView.light < DARK || mTop < WEAK);
         const bool nothing = !(weak && faint(best)) && (best < (weak ? DARK_PEAK : (mOnce ? 1.2f : 1.1f) + 2 * mNoise) * least ||
                                                         (count && far / count > (mOnce ? 0.9f : 0.92f) * best));
+        if ((p < 0 || (nothing && !mInside)) && beyond()) {
+            settle((float)mHigh);
+            return;
+        }
         if (p < 0 || (nothing && !mInside)) {
             /* Nothing to focus on. */
             mBare = mView.texture >= 0 && mView.texture < PLAIN_TEXTURE && mView.around < PLAIN_TEXTURE;
