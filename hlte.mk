@@ -38,6 +38,7 @@ TARGET_SCREEN_WIDTH := 1080
 
 # OTA: grow /system after flashing (the image is built for the 16 GB model's partition)
 PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/releasetools/check_restore.sh:install/bin/check_restore.sh \
     $(LOCAL_PATH)/releasetools/resize_system.sh:install/bin/resize_system.sh
 
 # Audio
@@ -85,15 +86,14 @@ PRODUCT_PACKAGES += \
 
 # Compile the apps people open most completely. Without this they run interpreted from the day a
 # build is flashed until Android's nightly optimisation has seen them used for a while (measured:
-# calculator 1050 -> 830 ms, camera 1190 -> 1050 ms cold start). Most of them also have a list of
-# their first classes, see msm8974-common/profiles.
+# calculator 1050 -> 830 ms, camera 1190 -> 1050 ms cold start). For others only what they use first
+# is compiled, from the lists in msm8974-common/profiles: they start as fast, and completely
+# compiled seven of them take 74 MB of the small system partition, which the Google apps need.
 PRODUCT_DEXPREOPT_SPEED_APPS += \
     Aperture \
     Contacts \
     DeskClock \
     Dialer \
-    DocumentsUI \
-    Etar \
     ExactCalculator \
     Glimpse \
     IntentResolver \
@@ -101,12 +101,7 @@ PRODUCT_DEXPREOPT_SPEED_APPS += \
     LineageParts \
     messaging \
     PackageInstaller \
-    Recorder \
-    SettingsIntelligence \
-    SoundPicker \
-    ThemePicker \
-    Twelve \
-    Updater
+    Recorder
 
 # Face unlock: LibreMobileOS software face unlock (front camera + TensorFlow Lite, open source).
 # The recognition runs in system_server, which loads libtensorflowlite_jni (face detector) and
