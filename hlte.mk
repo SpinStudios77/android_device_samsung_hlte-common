@@ -85,21 +85,28 @@ PRODUCT_PACKAGES += \
 
 # Compile the apps people open most completely. Without this they run interpreted from the day a
 # build is flashed until Android's nightly optimisation has seen them used for a while (measured:
-# calculator 1050 -> 830 ms, camera 1190 -> 1050 ms cold start). DocumentsUI is left out: compiled
-# completely it starts slower than from its usage profile (1010 / 760 ms).
+# calculator 1050 -> 830 ms, camera 1190 -> 1050 ms cold start). Most of them also have a list of
+# their first classes, see msm8974-common/profiles.
 PRODUCT_DEXPREOPT_SPEED_APPS += \
     Aperture \
     Contacts \
     DeskClock \
     Dialer \
+    DocumentsUI \
+    Etar \
     ExactCalculator \
     Glimpse \
     IntentResolver \
     LatinIME \
     LineageParts \
+    messaging \
     PackageInstaller \
     Recorder \
-    messaging
+    SettingsIntelligence \
+    SoundPicker \
+    ThemePicker \
+    Twelve \
+    Updater
 
 # Face unlock: LibreMobileOS software face unlock (front camera + TensorFlow Lite, open source).
 # The recognition runs in system_server, which loads libtensorflowlite_jni (face detector) and
