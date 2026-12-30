@@ -209,6 +209,10 @@ static void describe(Info *c) {
 
     /* lens, sensor, flash */
     put(m, ANDROID_FLASH_INFO_AVAILABLE, Bytes{(uint8_t)c->flash});
+    if (c->flash) {
+        put(m, ANDROID_FLASH_INFO_STRENGTH_DEFAULT_LEVEL, Ints{kTorchUsual});
+        put(m, ANDROID_FLASH_INFO_STRENGTH_MAXIMUM_LEVEL, Ints{kTorchMost});
+    }
     put(m, ANDROID_LENS_FACING, Bytes{(uint8_t)(c->back ? ANDROID_LENS_FACING_BACK : ANDROID_LENS_FACING_FRONT)});
     put(m, ANDROID_LENS_INFO_AVAILABLE_APERTURES, Floats{c->aperture});
     put(m, ANDROID_LENS_INFO_AVAILABLE_FILTER_DENSITIES, Floats{0});

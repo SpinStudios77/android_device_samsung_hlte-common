@@ -418,8 +418,6 @@ camera_module_t HAL_MODULE_INFO_SYM = {
 
 #define TORCH_CAMERA_ID "0"
 #define TORCH_PATH "/sys/class/camera/flash/rear_flash"
-/* Torch current code (MAX77803_TORCH_IOUT); 6 = board-8974.c default */
-#define TORCH_ON_LEVEL "6"
 
 static std::mutex gTorchLock;
 static const camera_module_callbacks_t *gModuleCallbacks = NULL;
@@ -476,8 +474,8 @@ static void torch_notify(int status)
 }
 
 /*
- * Brief: switch the rear LED in torch mode on or off through sysfs.
- * Params: on - true for TORCH_ON_LEVEL, false for off.
+ * Brief: switch the rear LED in torch mode on or off through sysfs, or change its brightness.
+ * Params: on - true for the level in camera3::kTorchLevel, or the usual one; false for off.
  * Returns: 0 on success, a negative errno otherwise.
  */
 static int torch_write(bool on)
@@ -488,7 +486,11 @@ static int torch_write(bool on)
         ALOGE("%s: open %s: %s", __FUNCTION__, TORCH_PATH, strerror(err));
         return -err;
     }
-    const char *value = on ? TORCH_ON_LEVEL : "0";
+    int level = property_get_int32(camera3::kTorchLevel, 0);    /* MAX77803_TORCH_IOUT */
+    if (level < 1 || level > camera3::kTorchMost)
+        level = camera3::kTorchUsual;
+    char value[12];
+    snprintf(value, sizeof(value), "%d", on ? level + camera3::kTorchDark : 0);
     ssize_t len = strlen(value);
     int ret = write(fd, value, len) == len ? 0 : -errno;
     if (ret)
