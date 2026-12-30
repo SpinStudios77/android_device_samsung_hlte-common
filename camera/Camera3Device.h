@@ -17,6 +17,12 @@ static constexpr char kQuick[] = "camera2-quick";
  * Orders for ExposureHelper.cpp and FocusHelper.cpp in the camera program: "time gain" of a fixed exposure, the longest exposure
  * time, and the place of the focus. Empty: everything is automatic. ExposureHelper.cpp reports the present "time gain".
  */
+/*
+ * For the wrapper's send_command(): does already what the next photo needs from the old driver. Returns 1 if the live picture had to
+ * start again for that; then the exposure has to settle once more.
+ */
+static constexpr int kReadyForPhoto = 0x43330001;
+
 static constexpr char kManualExposure[] = "camera.meter.manual", kLongestExposure[] = "camera.meter.longest";
 static constexpr char kManualFocus[] = "camera.focus.fixed", kExposure[] = "camera.meter.now";
 

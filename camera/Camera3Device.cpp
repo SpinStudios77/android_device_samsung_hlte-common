@@ -50,6 +50,9 @@ namespace camera3 {
 /* Requests that may wait for their picture; then the camera service has to wait. */
 static constexpr size_t kMostWaiting = 4;
 /* The same for photos: they take long, and closing the camera has to wait for all of them. */
+/* Whether the focus helper is searching, and how long a series of photos waits for that, in ns. */
+static constexpr char kFocusBusy[] = "camera.focus.busy";
+static constexpr int64_t kFocusWait = 1500000000;
 static constexpr size_t kMostPhotos = 1;
 /* How long to look whether another photo follows, in ms. */
 static constexpr int kFollows = 20;
@@ -72,7 +75,7 @@ static constexpr int kSettled = 12, kEarliest = 10, kSame = 8, kLatest = 40, kSa
 /* Pictures that the preparation of a photo takes, for apps that wait for its end. */
 static constexpr int kPrepare = 3;
 /* Pictures after a new exposure was set that still have the old one, measured, and how long to wait for the helper at most. */
-static constexpr int kExposureLate = 3, kExposureWait = 12;
+static constexpr int kExposureLate = 3, kExposureFresh = 6, kExposureWait = 14;
 
 /** @return the time in ns as the pictures count it */
 static int64_t now() {
@@ -171,6 +174,7 @@ class Device {
     Manual wished(const CameraMetadata &settings);
     void setPace(const CameraMetadata *settings);
     bool otherPace(const Request &r);
+    void waitForFocus(const Request &r);
     void waitForExposure(const Request &r);
     void answerPicture(Request *r);
     void answerPhoto(Request *r);
@@ -230,6 +234,7 @@ class Device {
     bool mPreview = false;
     bool mQuick = false;        /* the last request was one of several photos in quick succession */
     int mPictures = 0;          /* since the start of the live picture */
+    int mFresh = 0;             /* the same, but also counted anew after each photo */
     int mSince = 0, mSame = 0;  /* pictures since the app has changed the exposure, and of these the last ones with the same */
     int mBrightness = 0;        /* time and gain of the last picture together */
     std::vector<int32_t> mExposureWish;     /* what the app wants from the automatic exposure */
@@ -244,6 +249,7 @@ class Device {
     Manual mManual;             /* what the helpers were told last */
     std::string mExposureSeen;  /* the exposure set by the app that pictures have for sure */
     int mHeldFocus = -1;        /* where the helper holds the focus that the app has locked, -1 if the driver does */
+    bool mHeldForSeries = false;    /* the app hasn't locked it, it only stays for a series of photos */
     std::string mLongestSet;    /* the longest exposure time that the helper was told */
     std::string mExposureSet, mFocusSet;    /* what the helpers were told last */
     Property mExposureNow{kExposure}, mFocusNow{kFocusAt};
@@ -489,6 +495,7 @@ int Device::configure(camera3_stream_configuration_t *list) {
     mApplied.reset();
     mLocked = false;
     mHeldFocus = -1;
+    mHeldForSeries = false;
     ALOGI("live picture %dx%d, photos %dx%d, video %dx%d", live.width, live.height, photo.width, photo.height, film.width, film.height);
     return 0;
 }
@@ -675,6 +682,7 @@ void Device::work() {
         } else if (drop || (!mPreview && !startPreview(r))) {
             refuse(&r);
         } else {
+            waitForFocus(r);
             apply(r);
             if (!mPreview) {
                 refuse(&r);
@@ -684,6 +692,11 @@ void Device::work() {
                 continue;
             }
             if (r.photo && (mQuick || mManual.time >= 0)) holdFocus();
+            if (r.photo && !mRecording && mManual.time >= 0 && mOld->ops->send_command(mOld, kReadyForPhoto, 0, 0) == 1) {
+                mWindow.drop();
+                mFresh = 0;
+                mExposureSeen.clear();
+            }
             waitForExposure(r);
             if (r.photo && mRecording)
                 answerLive(&r);
@@ -747,7 +760,7 @@ bool Device::startPreview(const Request &r) {
     }
     mPreview = true;
     if (mVideo) startRecording();
-    mPictures = mSince = mSame = 0;
+    mPictures = mFresh = mSince = mSame = 0;
     mFocusMode = -1;
     mExposureSeen.clear();
     return true;
@@ -911,8 +924,10 @@ void Device::apply(const Request &r) {
     const auto letGo = [&] {
         if (mHeldFocus < 0) return;
         mHeldFocus = -1;
+        mHeldForSeries = false;
         setManual(wished(s), false);
     };
+    if (mHeldForSeries && !r.photo) letGo();
     e = s.find(ANDROID_CONTROL_AF_MODE);
     const uint8_t mode = e.count ? e.data.u8[0] : (uint8_t)ANDROID_CONTROL_AF_MODE_OFF;
     const bool follows = mode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE || mode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO;
@@ -1026,6 +1041,20 @@ void Device::setManual(const Manual &m, bool always) {
 }
 
 /*
+ * Brief: before a photo with an exposure that the app has set: lets the focus end a search that is going on. With the new exposure
+ *        the picture may be too dark for it, and the photo wasn't sharp then.
+ * Params: r - the request, not applied yet.
+ * Returns: nothing.
+ */
+void Device::waitForFocus(const Request &r) {
+    if (!r.photo || mRecording || mManual.focus >= 0 || manual(*mInfo, *r.settings).time < 0) return;
+    const int64_t begun = now();
+    while (!mFlushing && property_get_bool(kFocusBusy, false) && now() - begun < kFocusWait &&
+           mWindow.next(kPictureWait, [](const Picture &, int64_t) {})) watchExposure();
+    if (now() - begun > 100000000) ALOGI("waited %d ms for the focus before the exposure changes", (int)((now() - begun) / 1000000));
+}
+
+/*
  * Brief: waits until the pictures have the exposure that the app has chosen. It takes the sensor some pictures to change.
  * Only for a single picture: if the next request wants the same, the live picture goes on, and each says what it really has.
  * Params: r - the request.
@@ -1042,7 +1071,9 @@ void Device::waitForExposure(const Request &r) {
     }
     const auto skip = [&] { return !mFlushing && mWindow.next(kPictureWait, [](const Picture &, int64_t) {}); };
     int waited = 0;
-    while (waited < kExposureWait && (waited < kExposureLate || mExposureSet != mExposureNow.get()) && skip()) {
+    /* The live picture says itself what it has, but a photo has to be right. The helper reports a new exposure at once, so that proves nothing. */
+    const int late = r.photo ? kExposureFresh : kExposureLate;
+    while (waited < kExposureWait && (waited < late || mFresh < kExposureFresh || mExposureSet != mExposureNow.get()) && skip()) {
         waited++;
         watchExposure();
     }
@@ -1052,6 +1083,7 @@ void Device::waitForExposure(const Request &r) {
 /* Brief: has to be called for each picture that comes: sees whether the exposure still changes. Params: none. Returns: nothing. */
 void Device::watchExposure() {
     mPictures++;
+    mFresh++;
     mSince++;
     int time, gain;
     if (!mInfo->manual || sscanf(mExposureNow.get(), "%d %d", &time, &gain) != 2) return;
@@ -1258,14 +1290,20 @@ void Device::answerPicture(Request *r) {
 /*
  * Brief: lets the helper hold the focus that the app has locked, instead of the driver. While that does it, it can't change between
  *        a photo made of several pictures and a single one, so a photo with a fixed exposure would be made of several.
+ *        In a series of photos, and with an exposure of the app, also a focus that isn't locked: it would search anew after each photo,
+ *        and the photos of a series that apps merge would differ. If it searches right now, that may end first.
  * Params: none.
  * Returns: nothing.
  */
 void Device::holdFocus() {
     const uint8_t state = mFocus;
     const bool locked = state == ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED || state == ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
-    if (!mInfo->manual || !locked || mManual.focus >= 0 || !*mFocusNow.get()) return;
+    if (!mInfo->manual || mManual.focus >= 0 || !*mFocusNow.get()) return;
+    const int64_t begun = now();
+    while (!locked && !mFlushing && property_get_bool(kFocusBusy, false) && now() - begun < kFocusWait &&
+           mWindow.next(kPictureWait, [](const Picture &, int64_t) {})) watchExposure();
     mHeldFocus = std::clamp(atoi(mFocusNow.get()), 0, 1000);
+    mHeldForSeries = !locked;
     Manual m = mManual;
     m.focus = mHeldFocus;
     setManual(m, false);
@@ -1352,6 +1390,7 @@ void Device::answerPhoto(Request *r) {
         return;
     }
     mWindow.drop();
+    mFresh = 0;
     if (mOld->ops->start_preview(mOld)) {
         ALOGE("the live picture doesn't go on after the photo");
         stopPreview();

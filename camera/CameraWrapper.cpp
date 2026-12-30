@@ -56,6 +56,7 @@
 #include <CameraParameters.h>
 
 #include "Camera3Device.h"
+#include "Camera3Info.h"
 #include "Camera3Pictures.h"
 #include "HdrFusion.h"
 #include "VideoDenoise.h"
@@ -336,6 +337,8 @@ struct PhotoNr {
     bool front = false;      /* it is from the front camera */
     bool bare = false;       /* the app wants no thumbnail in it */
     std::thread worker;
+    int iso = 0;                /* what the app has set, else 0: see app_iso() */
+    bool alike = false;         /* one of several photos with an exposure of the app: they have to stay alike */
 };
 static PhotoNr gPhotoNr;
 
@@ -793,6 +796,7 @@ static bool gSmart = false;     /* photos get the exposure program for dim light
 static bool gHdrSeries = false;    /* the HDR mode takes HDR_SERIES pictures, not the HAL's own three */
 static bool gNightSeries = false;  /* the night mode takes a series with a dark picture, too */
 static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
+static bool gQuick = false;     /* the next photo of the back camera is one of several, see camera3::kQuick */
 static bool gFocusing = false;  /* the app has the back camera focus, or holds the focus */
 static bool gVideoUnsaid = false;   /* the back camera records, but the app's parameters don't say so, see set_up_for() */
 static bool gStaleSize = false;     /* the driver still has the sizes from before, see other_size() */
@@ -1231,6 +1235,7 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     const bool single = quick && !strcmp(quick, "1");
     params.remove(camera3::kQuick);
     if (id == 0) {
+        gQuick = single;
         const char *iso = params.get("iso");
         gSmart = !isVideo && !single && !gExposureLock.held && !gExposureLock.waits && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
                  property_get_bool(STEADY_PROP, true);
@@ -1803,6 +1808,8 @@ static bool shot_take_frame(const camera_memory_t *data)
         gPhotoNr.pending = property_get_bool(PHOTO_NR_PROP, true);
         gPhotoNr.quality = gShot.quality;
         gPhotoNr.front = gShot.camera != 0;
+        gPhotoNr.iso = 0;
+        gPhotoNr.alike = false;
         CameraParameters taken;
         taken.unflatten(android::String8(gShot.settings.c_str()));
         gPhotoNr.bare = no_thumbnail(taken);
@@ -1837,6 +1844,20 @@ static void photo_nr_join()
 }
 
 /*
+ * Brief: the ISO value that an app has set through the camera2 interface, or that belongs to a locked exposure. The driver
+ *        writes 100 into such photos, and the noise filter hardly did anything then.
+ * Params: none.
+ * Returns: the value, 0 if the exposure is automatic.
+ */
+static int app_iso()
+{
+    char text[PROPERTY_VALUE_MAX];
+    int time, gain;
+    property_get(camera3::kManualExposure, text, "");
+    return sscanf(text, "%d %d", &time, &gain) == 2 ? camera3::isoValue(gain) : 0;
+}
+
+/*
  * Brief: before a regular takePicture: mark the next compressed image as a
  *        photo to clean up, unless it is a video snapshot or the feature is off.
  * Params: id - camera id (its last parameters give the JPEG quality).
@@ -1855,6 +1876,8 @@ static void photo_nr_arm(int id)
     gPhotoNr.quality = quality > 0 ? std::min(quality, QUALITY_MOST) : QUALITY_MOST;
     gPhotoNr.front = id != 0;
     gPhotoNr.bare = no_thumbnail(params);
+    gPhotoNr.iso = id == 0 ? app_iso() : 0;
+    gPhotoNr.alike = gPhotoNr.iso > 0 && gQuick;
 }
 
 /*
@@ -1862,10 +1885,12 @@ static void photo_nr_arm(int id)
  *        re-encode it with the original EXIF and send it to the app. If any step
  *        fails, the original JPEG is sent unchanged.
  * Params: jpeg - the HAL's JPEG (moved in); quality - jpeg-quality to encode with; faces - it is from
- *         the front camera; bare - without a thumbnail.
+ *         the front camera; bare - without a thumbnail; given - the ISO value that the app has set, or 0;
+ *         alike - one of several photos with exposures that the app sets: the tint isn't measured then, as it
+ *         would be another one for each brightness, and merging the photos would make coloured spots.
  * Returns: nothing.
  */
-static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces, bool bare)
+static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces, bool bare, int given, bool alike)
 {
     using clock = std::chrono::steady_clock;
     auto ms = [](clock::time_point a, clock::time_point b) {
@@ -1878,11 +1903,12 @@ static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces, 
               (int64_t)img.width * img.height >= PHOTO_NR_MIN_PIXELS;
     auto t1 = clock::now();
     if (ok) {
-        const int iso = hdr::jpegIso(jpeg.data(), jpeg.size());
-        ALOGI("Photo NR: ISO %d", iso);
+        const int iso = given > 0 ? given : hdr::jpegIso(jpeg.data(), jpeg.size());
+        ALOGI("Photo NR: ISO %d%s", iso, given > 0 ? " (app)" : "");
         hdr::denoiseLuma(&img, PHOTO_NR_STRENGTH, iso);
         hdr::smoothChroma(&img, PHOTO_CHROMA_RADIUS, NR_CHROMA_SIGMA, iso);
-        hdr::neutralizeCast(&img, PHOTO_WHITE_BALANCE, nullptr, nullptr, faces);
+        if (!alike)
+            hdr::neutralizeCast(&img, PHOTO_WHITE_BALANCE, nullptr, nullptr, faces);
         hdr::naturalSkin(&img);
     }
     auto t2 = clock::now();
@@ -1933,7 +1959,7 @@ static bool photo_nr_take(const camera_memory_t *data)
         gPhotoNr.worker.join();  /* not busy: the previous one has finished */
     gPhotoNr.busy = true;
     gPhotoNr.worker = std::thread(photo_nr_worker, std::vector<uint8_t>(p, p + data->size),
-                                  gPhotoNr.quality, gPhotoNr.front, gPhotoNr.bare);
+                                  gPhotoNr.quality, gPhotoNr.front, gPhotoNr.bare, gPhotoNr.iso, gPhotoNr.alike);
     return true;
 }
 
@@ -2574,11 +2600,13 @@ void camera_release_recording_frame(struct camera_device * device,
 /**
  * Is the autofocus, while it follows the scene for photos, just looking for the sharpest place?
  * @param device camera
- * @return true if so
+ * @return true if so; no if an app holds the focus through the camera2 interface
  */
 static bool focus_searches(struct camera_device *device)
 {
-    return CAMERA_ID(device) == 0 && fixed_set_params && fixed_set_params[0] &&
+    char fixed[PROPERTY_VALUE_MAX];
+    return property_get(camera3::kManualFocus, fixed, "") == 0 &&
+            CAMERA_ID(device) == 0 && fixed_set_params && fixed_set_params[0] &&
             strstr(fixed_set_params[0], "focus-mode=continuous") && !strstr(fixed_set_params[0], "recording-hint=true") &&
             property_get_bool(FOCUS_BUSY_PROP, false);
 }
@@ -2913,6 +2941,21 @@ static void camera_put_parameters(struct camera_device *device, char *params)
         free(params);
 }
 
+/**
+ * Changes the driver between a series and one picture now, if the next photo needs that. Else it would happen while the photo is
+ * taken, and the live picture that starts again for it has an old exposure at first.
+ * @param device camera
+ * @return 1 if the live picture has started again, else 0
+ */
+static int ready_for_photo(struct camera_device *device)
+{
+    int frames;
+    if (CAMERA_ID(device) != 0 || gShotMode[0] != SHOT_NORMAL || gFocusing || VENDOR_CALL(device, recording_enabled))
+        return 0;
+    const bool series = smart_wanted(&frames);
+    return series != gBurst && set_burst(device, series) == series;
+}
+
 int camera_send_command(struct camera_device * device,
             int32_t cmd, int32_t arg1, int32_t arg2)
 {
@@ -2922,6 +2965,8 @@ int camera_send_command(struct camera_device * device,
     if(!device)
         return -EINVAL;
 
+    if (cmd == camera3::kReadyForPhoto)
+        return ready_for_photo(device);
     return VENDOR_CALL(device, send_command, cmd, arg1, arg2);
 }
 
