@@ -360,14 +360,14 @@ const Info *info(int id) {
 
 CameraMetadata defaults(const Info &c, int kind) {
     CameraMetadata m;
-    if (kind < CAMERA3_TEMPLATE_PREVIEW || kind > CAMERA3_TEMPLATE_MANUAL || kind == CAMERA3_TEMPLATE_ZERO_SHUTTER_LAG ||
-        (kind == CAMERA3_TEMPLATE_MANUAL && !c.manual))
-        return m;
+    if (kind < CAMERA3_TEMPLATE_PREVIEW || kind > CAMERA3_TEMPLATE_MANUAL || (kind == CAMERA3_TEMPLATE_MANUAL && !c.manual)) return m;
+    /* The one for photos without delay is like the one for the live picture. We needn't have it, but Google's Camera Go starts videos with it. */
     const bool video = kind == CAMERA3_TEMPLATE_VIDEO_RECORD || kind == CAMERA3_TEMPLATE_VIDEO_SNAPSHOT;
     const bool manual = kind == CAMERA3_TEMPLATE_MANUAL, focus = c.closest > 0;
     static const uint8_t kIntents[] = {
             0, ANDROID_CONTROL_CAPTURE_INTENT_PREVIEW, ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE,
-            ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD, ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT, 0,
+            ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD, ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT,
+            ANDROID_CONTROL_CAPTURE_INTENT_ZERO_SHUTTER_LAG,
             ANDROID_CONTROL_CAPTURE_INTENT_MANUAL};
 
     put(&m, ANDROID_CONTROL_CAPTURE_INTENT, Bytes{kIntents[kind]});
