@@ -55,6 +55,7 @@
 #include <media/hardware/HardwareAPI.h> /* VideoNativeHandleMetadata */
 #include <CameraParameters.h>
 
+#include "Camera3Device.h"
 #include "HdrFusion.h"
 #include "VideoDenoise.h"
 
@@ -96,8 +97,47 @@ int camera_set_parameters(struct camera_device * device, const char *params);
 static int camera_module_set_callbacks(const camera_module_callbacks_t *callbacks);
 static int camera_set_torch_mode(const char *camera_id, bool enabled);
 
+/*
+ * "1": apps with the camera2 interface get the device of Camera3Device.cpp, and those with the old interface still this one.
+ * Else there is only the old one, and Android translates between the two (ro.camera.legacy_camera2_shim).
+ */
+#define CAMERA2_PROP "persist.vendor.camera.camera2"
+
+/*
+ * Brief: whether the camera2 device is used. That can't change while the camera service runs.
+ * Params: none.
+ * Returns: see CAMERA2_PROP.
+ */
+static bool camera2_wanted()
+{
+    static const bool wanted = property_get_bool(CAMERA2_PROP, false);
+    return wanted;
+}
+
+/*
+ * Brief: camera_module_t::common.methods->open - opens a camera with the newest interface.
+ * Params: module - this module; name - the camera; device - out.
+ * Returns: 0 or an error.
+ */
+static int camera_open(const hw_module_t *module, const char *name, hw_device_t **device)
+{
+    if (camera2_wanted() && name && camera3::characteristics(atoi(name)))
+        return camera3::open(module, name, device, camera_device_open);
+    return camera_device_open(module, name, device);
+}
+
+/*
+ * Brief: camera_module_t::open_legacy - opens a camera with the old interface.
+ * Params: module - this module; name - the camera; version - of the interface; device - out.
+ * Returns: 0 or an error.
+ */
+static int camera_open_legacy(const hw_module_t *module, const char *name, uint32_t version, hw_device_t **device)
+{
+    return version == CAMERA_DEVICE_API_VERSION_1_0 ? camera_device_open(module, name, device) : -EINVAL;
+}
+
 static struct hw_module_methods_t camera_module_methods = {
-    .open = camera_device_open
+    .open = camera_open
 };
 
 #define KEY_VIDEO_FRAME_FORMAT "video-frame-format"
@@ -360,7 +400,7 @@ camera_module_t HAL_MODULE_INFO_SYM = {
     .get_camera_info = camera_get_camera_info,
     .set_callbacks = camera_module_set_callbacks,
     .get_vendor_tag_ops = NULL, /* remove compilation warnings */
-    .open_legacy = NULL, /* remove compilation warnings */
+    .open_legacy = camera_open_legacy,
     .set_torch_mode = camera_set_torch_mode,
     .init = NULL, /* remove compilation warnings */
     .reserved = {0}, /* remove compilation warnings */
@@ -1083,10 +1123,13 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
         if (want != SHOT_HDR && !gNightSeries)
             VENDOR_CALL(device, send_command, CAMERA_CMD_SET_HDR_SHOT, 0, 0);
     }
-    /* Not for videos and the modes above, and not if the app chooses the sensitivity itself. */
+    /* Not for videos and the modes above, not if the app chooses the sensitivity itself, and not for photos in quick succession. */
+    const char *quick = params.get(camera3::kQuick);
+    const bool single = quick && !strcmp(quick, "1");
+    params.remove(camera3::kQuick);
     if (id == 0) {
         const char *iso = params.get("iso");
-        gSmart = !isVideo && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
+        gSmart = !isVideo && !single && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
                  property_get_bool(STEADY_PROP, true);
         params.set(KEY_SHOT_MODE, gSmart ? SHOT_MODE_SMART : SHOT_MODE_NONE);
         params.set(KEY_ANTI_SHAKE, gSmart ? "1" : "0");
@@ -2230,6 +2273,28 @@ static void follow_flash(struct camera_device *device)
         set_burst(device, smart_wanted(&frames));
 }
 
+/* How long the driver may need after a photo until it lets the preview start again. Usually it's at most 0.4 s. */
+#define PREVIEW_BUSY_MS 3000
+
+/*
+ * Brief: starts the preview. For some time after a photo was delivered, the driver still tidies up and refuses that (-ENOSYS,
+ *        Android's "invalid operation"); then this waits for it.
+ * Params: device - camera.
+ * Returns: 0 or the driver's error.
+ */
+static int start_vendor_preview(struct camera_device * device)
+{
+    int rv = VENDOR_CALL(device, start_preview);
+    const int64_t begun = now_ms();
+    while (rv == -ENOSYS && now_ms() - begun < PREVIEW_BUSY_MS) {
+        usleep(30000);
+        rv = VENDOR_CALL(device, start_preview);
+    }
+    if (now_ms() - begun >= 30)
+        ALOGI("the driver was still busy, the preview started after %d ms: %d", (int)(now_ms() - begun), rv);
+    return rv;
+}
+
 int camera_start_preview(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -2239,13 +2304,13 @@ int camera_start_preview(struct camera_device * device)
         return -EINVAL;
 
     if (CAMERA_ID(device) != 0)
-        return VENDOR_CALL(device, start_preview);
+        return start_vendor_preview(device);
 
     int frames;
     set_burst(device, smart_wanted(&frames));  /* before the start it costs nothing */
     if (gSteady)
         send_parameters(device, fixed_set_params[0], true);
-    int rv = VENDOR_CALL(device, start_preview);
+    int rv = start_vendor_preview(device);
     if (rv != 0) {
         usleep(200000);
         rv = VENDOR_CALL(device, start_preview);
@@ -2443,6 +2508,26 @@ int camera_cancel_auto_focus(struct camera_device * device)
     return VENDOR_CALL(device, cancel_auto_focus);
 }
 
+/*
+ * If a photo comes less than a second after the last one, the driver starts a burst mode of its own: it goes on taking pictures that
+ * nobody wants, and refuses the preview for 0.8 s after this photo. So it is quicker to wait for the rest of the second.
+ */
+#define PHOTO_PACE_MS 1010
+
+/*
+ * Brief: waits until the driver takes a photo as a single one, see above.
+ * Params: none.
+ * Returns: nothing.
+ */
+static void keep_photo_pace()
+{
+    static int64_t last = -PHOTO_PACE_MS;
+    const int64_t wait = last + PHOTO_PACE_MS - now_ms();
+    if (wait > 0 && wait <= PHOTO_PACE_MS)
+        usleep(wait * 1000);
+    last = now_ms();
+}
+
 int camera_take_picture(struct camera_device * device)
 {
     ALOGI("%s", __FUNCTION__);
@@ -2477,6 +2562,7 @@ int camera_take_picture(struct camera_device * device)
         photo_nr_arm(id);
     if (id == 0)
         hold_focus(true);
+    keep_photo_pace();
     int ret = VENDOR_CALL(device, take_picture);
     if (id == 0 && ret)
         hold_focus(false);
@@ -2777,6 +2863,12 @@ static int camera_device_open(const hw_module_t* module, const char* name,
             gAppParams.clear();
             gDetecting = false;
             gLowLight = 0;
+            /* If this service had to start again, orders of an app with the camera2 interface may be left. */
+            for (const char *order : { camera3::kManualExposure, camera3::kLongestExposure, camera3::kManualFocus, camera3::kReport }) {
+                char value[PROPERTY_VALUE_MAX];
+                if (property_get(order, value, "") > 0)
+                    property_set(order, "");
+            }
         }
 
         camera_ops = (camera_device_ops_t*)malloc(sizeof(*camera_ops));
@@ -2890,6 +2982,10 @@ int camera_get_camera_info(int camera_id, struct camera_info *info)
     /* Fields that a 2.x module must provide */
     info->device_version = CAMERA_DEVICE_API_VERSION_1_0;
     info->static_camera_characteristics = NULL;
+    if (camera2_wanted() && camera3::characteristics(camera_id)) {
+        info->device_version = CAMERA_DEVICE_API_VERSION_3_4;
+        info->static_camera_characteristics = camera3::characteristics(camera_id);
+    }
     /* One ISP pipeline: each camera takes the whole budget, no explicit conflicts. */
     info->resource_cost = 100;
     info->conflicting_devices = NULL;

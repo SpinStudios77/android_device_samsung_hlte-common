@@ -15,6 +15,7 @@
 
 #include <dlfcn.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -26,6 +27,30 @@
 #include "FocusSearch.h"
 
 namespace {
+
+/* "1" while an app with the camera2 interface wants to know the present values (set by Camera3Device.cpp). */
+const char REPORT_PROP[] = "camera.helper.report";
+
+/*
+ * Brief: whether the present values have to be reported.
+ * Params: none.
+ * Returns: true if so.
+ */
+bool reports() {
+    static const prop_info *info = nullptr;
+    static uint32_t serial = ~0u;
+    static bool wanted = false;
+    if (!info && !(info = __system_property_find(REPORT_PROP)))
+        return false;
+    const uint32_t now = __system_property_serial(info);
+    if (now != serial) {
+        serial = now;
+        __system_property_read_callback(info, [](void *, const char *, const char *text, uint32_t) {
+            wanted = *text == '1';
+        }, nullptr);
+    }
+    return wanted;
+}
 
 /* The camera program uses a copy named after the camera module, which this library replaces; this one is the same. */
 const char REAL_LIBRARY[] = "/system/vendor/lib/libTsAf.so";
@@ -56,6 +81,13 @@ const char HOLD_PROP[] = "camera.focus.hold";
 /* The place the app chose, also from the wrapper. */
 const char PLACE_PROP[] = "camera.meter.place";
 
+/*
+ * Where the lens is, in 1/1000 of its way from infinity to the closest distance: where an app wants it, or nothing (set by
+ * Camera3Device.cpp), and where it is now (set here, at most every TELL_MS).
+ */
+const char FIXED_PROP[] = "camera.focus.fixed", NOW_PROP[] = "camera.focus.now";
+const int WAY = 1000, TELL_MS = 200;
+
 /* All functions of the library take four words at most. */
 typedef int (*Function)(int, int, int, int);
 
@@ -85,6 +117,11 @@ struct State {
     ExposureView view = nullptr;
     bool looked = false;            /* for the exposure helper */
     char place[PROP_VALUE_MAX] = "";    /* what PLACE_PROP said at the last search */
+    const prop_info *fixedInfo = nullptr;
+    uint32_t fixedSerial = ~0u;     /* of FIXED_PROP when it was read */
+    int fixed = -1;                 /* what it said, -1: nothing */
+    int told = -1;                  /* what NOW_PROP says, and since when */
+    double toldAt = 0;
 } s;
 
 /*
@@ -149,6 +186,43 @@ void range(int *far, int *near) {
 }
 
 /*
+ * Brief: where an app wants the lens.
+ * Params: none.
+ * Returns: from 0 to WAY, or -1 if the search below decides.
+ */
+int fixed() {
+    if (!s.fixedInfo && !(s.fixedInfo = __system_property_find(FIXED_PROP)))
+        return -1;
+    const uint32_t serial = __system_property_serial(s.fixedInfo);
+    if (serial != s.fixedSerial) {
+        s.fixedSerial = serial;
+        __system_property_read_callback(s.fixedInfo, [](void *, const char *, const char *text, uint32_t) {
+            s.fixed = *text ? atoi(text) : -1;
+        }, nullptr);
+    }
+    return s.fixed > WAY ? WAY : s.fixed;
+}
+
+/*
+ * Brief: tell the apps where the lens is.
+ * Params: far/near - its range; time - in seconds.
+ * Returns: nothing.
+ */
+void tell(int far, int near, double time) {
+    if (!reports())
+        return;
+    int at = (value(LENS) - far) * WAY / (near - far);
+    at = at < 0 ? 0 : at > WAY ? WAY : at;
+    if (abs(at - s.told) < 5 || time - s.toldAt < TELL_MS / 1000.0)
+        return;
+    s.told = at;
+    s.toldAt = time;
+    char text[PROP_VALUE_MAX];
+    snprintf(text, sizeof(text), "%d", at);
+    __system_property_set(NOW_PROP, text);
+}
+
+/*
  * Brief: what the exposure control saw of the current picture.
  * Params: none.
  * Returns: that, or a view that says it isn't known.
@@ -179,14 +253,22 @@ extern "C" {
 int AF_Lib_Algorithm(int a, int b, int c, int d) {
     if (!s.ours)
         return forward(ALGORITHM, a, b, c, d);
-    if (s.search.phase() == FocusSearch::WAIT) {
-        int far, near;
-        range(&far, &near);
+    int far, near;
+    range(&far, &near);
+    if (s.search.phase() == FocusSearch::WAIT)
         s.search.range(far, near);
-    }
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = t.tv_sec + t.tv_nsec / 1e9;
+    if (fixed() >= 0) {
+        const int there = far + (near - far) * fixed() / WAY;
+        if (value(LENS) != there)
+            move(there);
+        value(STATUS) = FocusSearch::FOCUSED;
+        s.last = now;
+        tell(far, near, now);
+        return 0;
+    }
     char until[PROP_VALUE_MAX] = "";
     const bool hold = __system_property_get(HOLD_PROP, until) > 0 && 1000 * now < atof(until);
     const int to = hold ? s.search.hold() :
@@ -195,6 +277,7 @@ int AF_Lib_Algorithm(int a, int b, int c, int d) {
     if (to != FocusSearch::KEEP)
         move(to);
     value(STATUS) = s.search.status();
+    tell(far, near, now);
     const int busy = s.mode >= FOLLOW_PHOTO && s.search.phase() != FocusSearch::WATCH;
     if (busy != s.busy) {
         s.busy = busy;

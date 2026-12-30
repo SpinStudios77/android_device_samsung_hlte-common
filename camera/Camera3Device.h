@@ -1,0 +1,40 @@
+/*
+ * SPDX-FileCopyrightText: 2026 SpinStudios77
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <hardware/hardware.h>
+#include <system/camera_metadata.h>
+
+namespace camera3 {
+
+/* A parameter for CameraWrapper.cpp: "1" for one of several photos in quick succession. */
+static constexpr char kQuick[] = "camera2-quick";
+
+/*
+ * Orders for ExposureHelper.cpp and FocusHelper.cpp in the camera program: "time gain" of a fixed exposure, the longest exposure
+ * time, the place of the focus, and "1" to report the present values. Empty: everything is automatic.
+ */
+static constexpr char kManualExposure[] = "camera.meter.manual", kLongestExposure[] = "camera.meter.longest";
+static constexpr char kManualFocus[] = "camera.focus.fixed", kReport[] = "camera.helper.report";
+
+/** Opens a camera the old way. @param name its number  @param device receives a camera_device_t  @return 0 or an error */
+typedef int (*OpenOld)(const hw_module_t *module, const char *name, hw_device_t **device);
+
+/**
+ * Opens a camera for apps that use the camera2 interface.
+ *
+ * @param module this library's module
+ * @param name number of the camera
+ * @param device receives a camera3_device_t
+ * @param openOld opens the same camera for the driver interface of 2012, which does the real work
+ * @return 0 or an error
+ */
+int open(const hw_module_t *module, const char *name, hw_device_t **device, OpenOld openOld);
+
+/** @param id number of the camera  @return what it tells the apps about itself, nullptr if there is no such camera */
+const camera_metadata_t *characteristics(int id);
+
+}  // namespace camera3

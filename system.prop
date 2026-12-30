@@ -95,3 +95,9 @@ log.tag.QCamera2HWI=W
 # Offer 4K videos to the camera app. It passes the encoder to the camera directly, others would draw
 # the pictures themselves and be too slow (see LegacyMetadataMapper)
 ro.camera.legacy_large_video_packages=.aperture
+
+# The back camera has a camera2 device of our own (camera/Camera3Device.cpp). Apps with the old interface still get the
+# driver directly, and so does Aperture, through Android's translation: 4K, 60 pictures per second and the stabilizer.
+persist.vendor.camera.camera2=1
+persist.camera.hal1.api1=true
+ro.camera.legacy_shim_packages=.aperture

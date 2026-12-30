@@ -16,6 +16,9 @@
  * up and nothing but colored dots is left. Now exposures get longer first (1/17 s), and then the picture stays a little darker.
  *
  * And it makes the dark pictures of an HDR photo much darker if something is blown out, like a window by day.
+ *
+ * For apps that set the exposure themselves (Camera3Device.cpp), it replaces what the library has decided on, and it tells
+ * them what the exposure is.
  */
 #define LOG_TAG "ExposureHelper"
 
@@ -25,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <algorithm>
 
@@ -44,10 +48,10 @@
     F(TsAE_ManualSv_set) F(TsAE_ManualTv_set) F(TsAE_MeteringMode_set) F(TsAE_start) F(TsAE_stop) F(TsAeFlashState_Change) \
     F(TsAeFlash_GetState) F(TsAeFlash_SetState) F(TsAeFrameBuffer_Reset) F(TsAeLibGetVersion) F(TsAeResouce_GetCurrentSceneNumber) \
     F(TsAeResource_FlashGetValue) F(TsAeResource_GetAeEntry) F(TsAeResource_GetAeProperty) F(TsAeResource_GetFlashCon_MainFlash) \
-    F(TsAeResource_GetSceneQty) F(TsAeResource_GetValue) F(TsAeResource_Init) F(TsAeResource_SetConfigData) F(TsAeState_Init) \
+    F(TsAeResource_GetSceneQty) F(TsAeResource_Init) F(TsAeResource_SetConfigData) F(TsAeState_Init) \
     F(TsAe_Adb_Print) F(TsAe_Get_DebugInfo)
 
-/* Their places in the table of addresses; the last three are the functions that are changed here. */
+/* Their places in the table of addresses; the last four are the functions that are changed here. */
 enum {
 #define PLACE(name) AT_##name,
     FORWARDED(PLACE)
@@ -55,6 +59,7 @@ enum {
     AT_TsAeState_Main,
     AT_TsAE_AntiShake_set,
     AT_TsAe_HDR_Params,
+    AT_TsAeResource_GetValue,
     COUNT
 };
 
@@ -76,7 +81,33 @@ void *gExposureCalls[COUNT];
 FORWARDED(JUMP)
 #undef JUMP
 
+extern "C" int TsAeResource_GetValue(int kind, int b, int c, int d);
+
 namespace {
+
+/* "1" while an app with the camera2 interface wants to know the present values (set by Camera3Device.cpp). */
+const char REPORT_PROP[] = "camera.helper.report";
+
+/*
+ * Brief: whether the present values have to be reported.
+ * Params: none.
+ * Returns: true if so.
+ */
+bool reports() {
+    static const prop_info *info = nullptr;
+    static uint32_t serial = ~0u;
+    static bool wanted = false;
+    if (!info && !(info = __system_property_find(REPORT_PROP)))
+        return false;
+    const uint32_t now = __system_property_serial(info);
+    if (now != serial) {
+        serial = now;
+        __system_property_read_callback(info, [](void *, const char *, const char *text, uint32_t) {
+            wanted = *text == '1';
+        }, nullptr);
+    }
+    return wanted;
+}
 
 typedef int (*Function)(int, int, int, int);
 
@@ -87,6 +118,7 @@ const char *const NAMES[COUNT] = {
     "TsAeState_Main",
     "TsAE_AntiShake_set",
     "TsAe_HDR_Params",
+    "TsAeResource_GetValue",
 };
 
 /*
@@ -129,6 +161,22 @@ const int TWO_STOPS = 512, SERIES_LONGEST = 768;
  */
 const char DEEP_PROP[] = "camera.series.deep";  /* "1": the next series is for HDR; set by CameraWrapper.cpp */
 const int BLOWN = 3950, BLOWN_LEAST = 2, DEEPEST = 1536, DAYLIGHT = -1300;
+/*
+ * "time gain", as the library counts them: the exposure an app has chosen, or nothing (set by Camera3Device.cpp), and the
+ * current one (set here, when it has changed by TOLD, but at most every TELL_MS).
+ */
+const char MANUAL_PROP[] = "camera.meter.manual", NOW_PROP[] = "camera.meter.now";
+const int TOLD = 8, TELL_MS = 200;
+/*
+ * Everything in what TsAeResource_GetValue() returns that depends on the exposure, in bytes: time and gain as wished and as
+ * used (the last ones), and the light that belongs to them, which counts from ISO_100.
+ */
+const int APERTURE_AT = 0x1a, TIMES[] = {0x1c, 0x2a}, GAINS[] = {0x1e, 0x28, 0x2c, 0x2e}, LIGHTS[] = {0x20, 0x26}, ISO_100 = 1280;
+/* The longest exposure time of the live picture, as the library counts it, or nothing: for apps that want a certain pace in the
+ * dark, too. The gain makes up for it, up to MOST_GAIN, which the library uses itself. */
+const char LONGEST_PROP[] = "camera.meter.longest";
+const int MOST_GAIN = 2702;
+
 /* Places of the exposure time and the gain in what TsAeResource_GetValue() returns, in bytes. */
 const int TIME_AT = 0x1c, GAIN_AT = 0x1e;
 
@@ -148,6 +196,22 @@ float brighter = MOST_BRIGHTER;     /* how much brighter the picture may get now
 int steady = 0;              /* what was asked for with TsAE_AntiShake_set() */
 bool longer = false;         /* longer exposures all the same */
 int sure = 0;                /* pictures in a row that speak for changing that */
+
+/* The exposure that an app has chosen. */
+struct Manual {
+    bool chosen = false;
+    int time = 0, gain = 0;
+    const prop_info *info = nullptr;
+    uint32_t serial = ~0u;   /* of the property when it was read */
+} manual;
+/* The longest time of the live picture. */
+struct Longest {
+    int time = 0;            /* 0 if any will do */
+    const prop_info *info = nullptr;
+    uint32_t serial = ~0u;   /* of the property when it was read */
+} longest;
+int toldTime = 0, toldGain = 0;     /* what NOW_PROP says */
+int64_t told = 0;                   /* and since when, in ms */
 
 /*
  * Brief: stands in for a function that Samsung's library doesn't have.
@@ -248,6 +312,101 @@ void lookForPlace() {
 }
 
 /*
+ * Brief: take over the exposure that an app has chosen from the property, if that has changed.
+ * Params: none.
+ * Returns: nothing.
+ */
+void lookForManual() {
+    if (!manual.info && !(manual.info = __system_property_find(MANUAL_PROP)))
+        return;
+    const uint32_t serial = __system_property_serial(manual.info);
+    if (serial == manual.serial)
+        return;
+    manual.serial = serial;
+    __system_property_read_callback(manual.info, [](void *, const char *, const char *text, uint32_t) {
+        manual.chosen = sscanf(text, "%d %d", &manual.time, &manual.gain) == 2;
+    }, nullptr);
+}
+
+/*
+ * Brief: take over the longest time of the live picture from the property, if that has changed.
+ * Params: none.
+ * Returns: nothing.
+ */
+void lookForLongest() {
+    if (!longest.info && !(longest.info = __system_property_find(LONGEST_PROP)))
+        return;
+    const uint32_t serial = __system_property_serial(longest.info);
+    if (serial == longest.serial)
+        return;
+    longest.serial = serial;
+    __system_property_read_callback(longest.info, [](void *, const char *, const char *text, uint32_t) {
+        longest.time = atoi(text);
+    }, nullptr);
+}
+
+/*
+ * Brief: make the exposure time no longer than the longest one, with more gain instead.
+ * Params: value - what the library's TsAeResource_GetValue() has returned.
+ * Returns: nothing.
+ */
+void shortenExposure(int value) {
+    const auto at = [value](int place) -> int16_t & { return *(int16_t *)(value + place); };
+    const int time = at(TIMES[1]), gain = at(GAINS[3]), more = longest.time - time;
+    if (longest.time <= 0 || more <= 0)
+        return;
+    const int brighter = std::max(gain, std::min(MOST_GAIN, gain + more));
+    for (const int place : TIMES)
+        at(place) = (int16_t)longest.time;
+    for (const int place : GAINS)
+        at(place) = (int16_t)brighter;
+    for (const int place : LIGHTS)
+        at(place) = (int16_t)(at(APERTURE_AT) + longest.time - brighter + ISO_100);
+}
+
+/*
+ * Brief: put the chosen exposure in place of the library's.
+ * Params: value - what the library's TsAeResource_GetValue() has returned.
+ * Returns: nothing.
+ */
+void replaceExposure(int value) {
+    const auto at = [value](int place) -> int16_t & { return *(int16_t *)(value + place); };
+    for (const int place : TIMES)
+        at(place) = (int16_t)manual.time;
+    for (const int place : GAINS)
+        at(place) = (int16_t)manual.gain;
+    for (const int place : LIGHTS)
+        at(place) = (int16_t)(at(APERTURE_AT) + manual.time - manual.gain + ISO_100);
+}
+
+/*
+ * Brief: tell the apps what the exposure is now.
+ * Params: none.
+ * Returns: nothing.
+ */
+void tellExposure() {
+    if (!reports())
+        return;
+    const int value = TsAeResource_GetValue(0, 0, 0, 0);
+    if (!value)
+        return;
+    const int time = *(int16_t *)(value + TIMES[1]), gain = *(int16_t *)(value + GAINS[3]);
+    if (abs(time - toldTime) < TOLD && abs(gain - toldGain) < TOLD)
+        return;
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    const int64_t now = t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+    if (now - told < TELL_MS)
+        return;
+    told = now;
+    toldTime = time;
+    toldGain = gain;
+    char text[PROP_VALUE_MAX];
+    snprintf(text, sizeof(text), "%d %d", time, gain);
+    __system_property_set(NOW_PROP, text);
+}
+
+/*
  * Brief: make the values say how bright the place is, see above.
  * Params: grids - the addresses of the GRIDS grids, whose values are changed.
  * Returns: nothing.
@@ -333,6 +492,8 @@ extern "C" __attribute__((visibility("default"))) bool ExposureHelperView(bool a
  */
 extern "C" __attribute__((visibility("default"))) int TsAeState_Main(int a, int b, int c, int d) {
     lookForPlace();
+    lookForManual();
+    lookForLongest();
     uint32_t *entry = (uint32_t *)((Function)gExposureCalls[AT_TsAeResource_GetAeEntry])(0, 0, 0, 0);
     if (entry && entry[GRIDS_AT] && entry[GRIDS_AT + 1] && entry[GRIDS_AT + 2] && entry[GRIDS_AT + 3]) {
         memcpy(seen, (const void *)entry[GRIDS_AT], sizeof(seen));
@@ -340,7 +501,23 @@ extern "C" __attribute__((visibility("default"))) int TsAeState_Main(int a, int 
         watchGain();
         lookAtPlace((uint16_t *const *)&entry[GRIDS_AT]);
     }
-    return ((Function)gExposureCalls[AT_TsAeState_Main])(a, b, c, d);
+    const int result = ((Function)gExposureCalls[AT_TsAeState_Main])(a, b, c, d);
+    tellExposure();
+    return result;
+}
+
+/*
+ * Brief: the camera program asks what the library has decided on; it gets the exposure that the app has chosen, if there is one.
+ * Params: kind - 0 for the live picture, 1 for photos, 2 and 3 for the flash; b/c/d - whatever else the camera program passes.
+ * Returns: the address of the values, like the library.
+ */
+extern "C" __attribute__((visibility("default"))) int TsAeResource_GetValue(int kind, int b, int c, int d) {
+    const int value = ((Function)gExposureCalls[AT_TsAeResource_GetValue])(kind, b, c, d);
+    if (value && manual.chosen && kind <= 1)
+        replaceExposure(value);
+    else if (value && kind == 0)
+        shortenExposure(value);
+    return value;
 }
 
 /*

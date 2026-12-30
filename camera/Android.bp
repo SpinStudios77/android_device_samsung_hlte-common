@@ -4,12 +4,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Camera HAL1 wrapper around the stock camera.vendor.msm8974 blob.
+// Camera HAL1 wrapper around the stock camera.vendor.msm8974 blob, and a camera2 (HAL3) device on top of it.
 cc_library_shared {
     name: "camera.msm8974",
     relative_install_path: "hw",
     vendor: true,
     srcs: [
+        "Camera3Device.cpp",
+        "Camera3Info.cpp",
+        "Camera3Pictures.cpp",
         "CameraWrapper.cpp",
         "HdrFusion.cpp",
         "VideoDenoise.cpp",
@@ -25,11 +28,13 @@ cc_library_shared {
         "libbase",
     ],
     shared_libs: [
+        "libcamera_metadata",
         "libcutils",
         "libdl",
         "libhardware",
         "libjpeg",
         "liblog",
+        "libsync",
         "libutils",
     ],
 }
