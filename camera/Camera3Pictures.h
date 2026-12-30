@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <map>
 #include <hardware/camera.h>
 #include <hardware/gralloc.h>
 
@@ -12,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace camera3 {
@@ -129,6 +131,76 @@ class PreviewWindow {
     std::deque<Buffer *> mNewest;
     int mCount = 0, mWidth = 0, mHeight = 0, mFormat = 0, mUsage = 0;
     int64_t mTime = 0;
+};
+
+/*
+ * The pictures of the driver's video stream. The driver only has a few and needs each back soon. They go back from a thread of their
+ * own: the driver takes them only when it isn't busy, which takes a quarter of a second at the beginning of a photo.
+ */
+class VideoPictures {
+  public:
+    /** Gives a picture back to the driver. @param frame what came with it */
+    typedef std::function<void(const void *frame)> Release;
+
+    ~VideoPictures();
+
+    /**
+     * Begins with a new video.
+     *
+     * @param width size of its pictures
+     * @param height size of its pictures
+     * @param release how to give one back
+     */
+    void start(int width, int height, Release release);
+
+    /** Gives all pictures back; the driver has to take care of those that still come. */
+    void stop();
+
+    /** Gives all pictures but the newest one back, for the time in which nobody wants them. */
+    void rest();
+
+    /**
+     * Takes a picture from the driver.
+     *
+     * @param data memory with descriptions of all buffers (VideoNativeHandleMetadata)
+     * @param index which one
+     */
+    void arrive(const camera_memory_t *data, unsigned index);
+
+    /**
+     * Waits for a picture and uses the newest one.
+     *
+     * @param ms how long to wait at most
+     * @param use gets the picture, which is only valid during the call
+     * @return false if none came
+     */
+    bool next(int ms, const std::function<void(const Picture &)> &use);
+
+  private:
+    struct Frame {
+        const void *description;
+        int fd;
+        size_t size;
+    };
+    struct Mapping {
+        uint8_t *data;
+        size_t size;
+    };
+
+    uint8_t *map(const Frame &frame);
+    void giveBack(const std::vector<const void *> &used);
+    void returnThem();
+
+    std::mutex mLock;
+    std::condition_variable mCame, mUsedCame;
+    std::deque<Frame> mFrames;
+    std::deque<const void *> mUsed;         /* on their way back to the driver */
+    std::thread mReturner;
+    Release mRelease;
+    int mWidth = 0, mHeight = 0;
+    bool mOn = false;
+    int mIon = -1;                          /* for the processor's cache */
+    std::map<uint64_t, Mapping> mMappings;  /* only used in next() and after stop() */
 };
 
 }  // namespace camera3

@@ -177,7 +177,7 @@ static void describe(Info *c) {
     }
     put(m, ANDROID_CONTROL_AE_AVAILABLE_MODES, exposure);
     put(m, ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, numbers(kFlicker));
-    put(m, ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, Ints{7, 30, 15, 30, 30, 30});
+    put(m, ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, Ints{7, 30, 15, 15, 15, 30, 30, 30});
     put(m, ANDROID_CONTROL_AE_COMPENSATION_RANGE, Ints{-4, 4});
     const camera_metadata_rational_t half{1, 2};
     m->update(ANDROID_CONTROL_AE_COMPENSATION_STEP, &half, 1);
@@ -251,7 +251,9 @@ static void describe(Info *c) {
             for (int64_t v : {(int64_t)format, (int64_t)s.width, (int64_t)s.height, stall}) stalls.push_back(v);
         }
     };
+    add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, c->film, kFrame, 0);
     add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, c->video, kFrame, 0);
+    add(HAL_PIXEL_FORMAT_YCbCr_420_888, c->film, kFrame, 0);
     add(HAL_PIXEL_FORMAT_YCbCr_420_888, c->video, kFrame, 0);
     add(HAL_PIXEL_FORMAT_BLOB, c->photo, kFrame, kPhotoPause);
     put(m, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, streams);
@@ -313,7 +315,8 @@ static const std::vector<Info> &cameras() {
         back.closest = 10;
         back.video = {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {800, 480}, {720, 480}, {640, 480},
                       {352, 288}, {320, 240}, {176, 144}};
-        back.photo = {{4128, 3096}, {4128, 2322}, {3264, 2448}, {3264, 1836}, {2560, 1920}, {2048, 1536}, {2048, 1152},
+        back.film = {{3840, 2160}};
+    back.photo = {{4128, 3096}, {4128, 2322}, {3264, 2448}, {3264, 1836}, {2560, 1920}, {2048, 1536}, {2048, 1152},
                       {1920, 1080}, {1280, 960}, {1280, 720}, {640, 480}};
         back.zoom = zoom;
         back.shortest = 100000;
@@ -476,9 +479,23 @@ Manual manual(const Info &c, const CameraMetadata &request) {
     return m;
 }
 
+void keepPhotoSettings(const CameraParameters &before, CameraParameters *p) {
+    for (const char *key : {CameraParameters::KEY_JPEG_QUALITY, CameraParameters::KEY_JPEG_THUMBNAIL_QUALITY,
+                            CameraParameters::KEY_JPEG_THUMBNAIL_WIDTH, CameraParameters::KEY_JPEG_THUMBNAIL_HEIGHT,
+                            CameraParameters::KEY_ROTATION, CameraParameters::KEY_GPS_LATITUDE, CameraParameters::KEY_GPS_LONGITUDE,
+                            CameraParameters::KEY_GPS_ALTITUDE, CameraParameters::KEY_GPS_TIMESTAMP,
+                            CameraParameters::KEY_GPS_PROCESSING_METHOD}) {
+        const char *value = before.get(key);
+        if (value)
+            p->set(key, value);
+        else
+            p->remove(key);
+    }
+}
+
 bool steadyPace(const CameraMetadata &request) {
     const camera_metadata_ro_entry fps = request.find(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
-    return fps.count == 2 && fps.data.i32[0] >= 24;
+    return fps.count == 2 && (fps.data.i32[0] >= 24 || fps.data.i32[0] == fps.data.i32[1]);
 }
 
 void translate(const Info &c, const CameraMetadata &request, CameraParameters *p, bool fixed) {
@@ -508,7 +525,8 @@ void translate(const Info &c, const CameraMetadata &request, CameraParameters *p
     const camera_metadata_ro_entry fps = request.find(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
     if (fps.count == 2) {
         char text[32];
-        snprintf(text, sizeof(text), "%d,%d", std::max(7, fps.data.i32[0]) * 1000, std::min(30, fps.data.i32[1]) * 1000);
+        snprintf(text, sizeof(text), "%d,%d", std::max(7, fps.data.i32[0]) * 1000,
+                 fps.data.i32[1] < 30 ? 30000 : std::min(30, fps.data.i32[1]) * 1000);     /* for less, see Device::answerPicture() */
         p->set(CameraParameters::KEY_PREVIEW_FPS_RANGE, text);
     }
 

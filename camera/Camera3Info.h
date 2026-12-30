@@ -32,6 +32,7 @@ struct Info {
     bool flash;
     bool manual;            /* exposure and focus can be set by the app, see ExposureHelper.cpp and FocusHelper.cpp */
     std::vector<Size> video;    /* live picture, videos and pictures for analysis */
+    std::vector<Size> film;     /* the same, but larger than the driver's live picture can be: from its video stream */
     std::vector<Size> photo;
     std::vector<int> zoom;      /* steps in 1/100 */
     /* limits for manual photos */
@@ -83,6 +84,14 @@ int64_t exposureTime(int time);
 
 /** @param gain as in Manual  @return ISO value */
 int isoValue(int gain);
+
+/**
+ * Leaves the settings that only matter for photos as they were before.
+ *
+ * @param before settings with the values to keep
+ * @param p gets them
+ */
+void keepPhotoSettings(const CameraParameters &before, CameraParameters *p);
 
 /** @return whether a request wants pictures at the pace of a video, even in the dark.  @param request the request */
 bool steadyPace(const CameraMetadata &request);

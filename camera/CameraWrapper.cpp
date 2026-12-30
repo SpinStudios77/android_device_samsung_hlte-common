@@ -2683,8 +2683,11 @@ int camera_take_picture(struct camera_device * device)
     if(!device)
         return -EINVAL;
 
-    /* If the app has the focus held, the search has ended, and there was a wait before that. */
-    if (!gFocusing)
+    /* Not while a video runs, it would stand still. And if the app has the focus held, the search has ended, and there was a wait before that. */
+    const bool filming = VENDOR_CALL(device, recording_enabled);
+    if (filming)
+        ;
+    else if (!gFocusing)
         let_focus_settle(device);
     else if (CAMERA_ID(device) == 0)
         finish_late_focus();
@@ -2711,7 +2714,8 @@ int camera_take_picture(struct camera_device * device)
         photo_nr_arm(id);
     if (id == 0)
         hold_focus(true);
-    keep_photo_pace();
+    if (!filming)
+        keep_photo_pace();
     int ret = VENDOR_CALL(device, take_picture);
     if (id == 0 && ret)
         hold_focus(false);

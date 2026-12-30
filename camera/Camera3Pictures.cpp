@@ -11,13 +11,19 @@
 
 #include <cutils/properties.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <log/log.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <media/hardware/HardwareAPI.h>
 #include <system/graphics.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -250,11 +256,11 @@ static void halve(const uint8_t *from, int fromStride, int width, int height, ui
  * Brief: scales one plane between neighbours, line by line.
  * Params: from/fromStride - first value of the wanted part, bytes per line; width/height - its size in values (pairs count
  *         as one); to/toStride/toWidth/toHeight - the same of the result; step - 1 for single values, 2 for pairs;
- *         swap - swap the values of the pairs.
+ *         swap - swap the values of the pairs; first/end - which lines of the result to make.
  * Returns: nothing.
  */
 static void scale(const uint8_t *from, int fromStride, int width, int height, uint8_t *to, int toStride, int toWidth,
-                  int toHeight, int step, bool swap) {
+                  int toHeight, int step, bool swap, int first, int end) {
     std::vector<int> place(toWidth), share(toWidth);
     for (int x = 0; x < toWidth; x++) {
         const int64_t at = std::max<int64_t>(0, ((2 * x + 1) * (int64_t)width * 128) / toWidth - 128);
@@ -278,7 +284,7 @@ static void scale(const uint8_t *from, int fromStride, int width, int height, ui
         }
         return lines[slot].data();
     };
-    for (int y = 0; y < toHeight; y++) {
+    for (int y = first; y < end; y++) {
         const int64_t at = std::max<int64_t>(0, ((2 * y + 1) * (int64_t)height * 128) / toHeight - 128);
         const int row = std::min((int)(at >> 8), std::max(0, height - 2));
         const int b = height < 2 ? 0 : (int)std::min<int64_t>(256, at - ((int64_t)row << 8)), a = 256 - b;
@@ -304,19 +310,54 @@ static void scale(const uint8_t *from, int fromStride, int width, int height, ui
     }
 }
 
+/*
+ * Brief: copies a plane.
+ * Params: from/fromStride - the plane, bytes per line; bytes/rows - its size; to/toStride - the result; swap - swap the values of pairs.
+ * Returns: nothing.
+ */
+static void copyRows(const uint8_t *from, int fromStride, int bytes, int rows, uint8_t *to, int toStride, bool swap) {
+    for (int i = 0; i < rows; i++) {
+        if (swap)
+            copySwapped(from + i * fromStride, to + i * toStride, bytes);
+        else
+            memcpy(to + i * toStride, from + i * fromStride, bytes);
+    }
+}
+
+/*
+ * Brief: does a job in several parts, for large pictures on several cores at the same time.
+ * Params: large - whether that is worth it; rows - of a picture, even; job - gets the first row of a part and the one after its last,
+ *         both even.
+ * Returns: when all parts are done.
+ */
+static void inParts(bool large, int rows, const std::function<void(int, int)> &job) {
+    if (!large) return job(0, rows);
+    constexpr int kParts = 3;
+    std::thread others[kParts - 1];
+    const auto edge = [&](int part) { return part == kParts ? rows : (rows * part / kParts) & ~3; };
+    for (int i = 1; i < kParts; i++) others[i - 1] = std::thread([&, i] { job(edge(i), edge(i + 1)); });
+    job(0, edge(1));
+    for (std::thread &t : others) t.join();
+}
+
 void copy(const Picture &from, const Picture &to) {
     const Crop c = middle(from.width, from.height, to.width, to.height);
+    const bool large = c.width * c.height > 1920 * 1088;
     const uint8_t *y = from.y + c.y * from.yStride + c.x;
     const uint8_t *uv = from.uv + c.y / 2 * from.uvStride + c.x;
     const bool swap = from.vFirst != to.vFirst;
     if (c.width == to.width && c.height == to.height) {
-        for (int i = 0; i < to.height; i++) memcpy(to.y + i * to.yStride, y + i * from.yStride, to.width);
-        for (int i = 0; i < to.height / 2; i++) {
-            if (swap)
-                copySwapped(uv + i * from.uvStride, to.uv + i * to.uvStride, to.width);
-            else
-                memcpy(to.uv + i * to.uvStride, uv + i * from.uvStride, to.width);
-        }
+        inParts(large, to.height, [&](int a, int b) {
+            copyRows(y + a * from.yStride, from.yStride, to.width, b - a, to.y + a * to.yStride, to.yStride, false);
+            copyRows(uv + a / 2 * from.uvStride, from.uvStride, to.width, (b - a) / 2, to.uv + a / 2 * to.uvStride, to.uvStride, swap);
+        });
+        return;
+    }
+    if (c.width == 2 * to.width && c.height == 2 * to.height && !swap) {
+        inParts(large, to.height, [&](int a, int b) {
+            halve(y + 2 * a * from.yStride, from.yStride, c.width, 2 * (b - a), to.y + a * to.yStride, to.yStride, 1);
+            halve(uv + a * from.uvStride, from.uvStride, to.width, b - a, to.uv + a / 2 * to.uvStride, to.uvStride, 2);
+        });
         return;
     }
     /* Much smaller pictures are halved first: else details would be left out, not averaged. */
@@ -326,15 +367,24 @@ void copy(const Picture &from, const Picture &to) {
         const int w = width / 2 & ~1, h = height / 2 & ~1;
         std::vector<uint8_t> &next = small[turn];
         next.resize(w * h * 3 / 2);
-        halve(y, yStride, 2 * w, 2 * h, next.data(), w, 1);
-        halve(uv, uvStride, w, h, next.data() + w * h, w, 2);
+        inParts(w * h * 4 > 1920 * 1088, h, [&](int a, int b) {
+            halve(y + 2 * a * yStride, yStride, 2 * w, 2 * (b - a), next.data() + a * w, w, 1);
+            halve(uv + a * uvStride, uvStride, w, b - a, next.data() + w * h + a / 2 * w, w, 2);
+        });
         y = next.data();
         uv = y + w * h;
         width = yStride = uvStride = w;
         height = h;
     }
-    scale(y, yStride, width, height, to.y, to.yStride, to.width, to.height, 1, false);
-    scale(uv, uvStride, width / 2, height / 2, to.uv, to.uvStride, to.width / 2, to.height / 2, 2, swap);
+    if (width == to.width && height == to.height) {
+        copyRows(y, yStride, width, height, to.y, to.yStride, false);
+        copyRows(uv, uvStride, width, height / 2, to.uv, to.uvStride, swap);
+        return;
+    }
+    inParts(to.width * to.height > 640 * 480, to.height, [&](int a, int b) {
+        scale(y, yStride, width, height, to.y, to.yStride, to.width, to.height, 1, false, a, b);
+        scale(uv, uvStride, width / 2, height / 2, to.uv, to.uvStride, to.width / 2, to.height / 2, 2, swap, a / 2, b / 2);
+    });
 }
 
 /* Buffers that the driver may leave to the window at any time. */
@@ -505,6 +555,155 @@ bool PreviewWindow::next(int ms, const std::function<void(const Picture &, int64
     for (Buffer &other : mBuffers)
         if (&other == b && b->state == Buffer::READ) b->state = Buffer::FREE;
     return true;
+}
+
+/* ------------------------------------------------ the video stream ------------------------------------------------ */
+
+namespace {
+
+/* The kernel's interface for the caches of ION buffers (linux/msm_ion.h). */
+struct IonFlush {
+    void *handle;
+    int fd;
+    void *vaddr;
+    unsigned int offset;
+    unsigned int length;
+};
+struct IonCustom {
+    unsigned int cmd;
+    unsigned long arg;
+};
+constexpr unsigned long kIonCustom = _IOWR('I', 6, IonCustom), kIonInvalidate = _IOWR('M', 1, IonFlush);
+
+}  // namespace
+
+VideoPictures::~VideoPictures() {
+    stop();
+    if (mIon >= 0) close(mIon);
+}
+
+void VideoPictures::start(int width, int height, Release release) {
+    stop();
+    std::lock_guard<std::mutex> hold(mLock);
+    if (mIon < 0) mIon = ::open("/dev/ion", O_RDONLY | O_CLOEXEC);
+    mWidth = width;
+    mHeight = height;
+    mRelease = std::move(release);
+    mOn = true;
+    mReturner = std::thread(&VideoPictures::returnThem, this);
+}
+
+void VideoPictures::stop() {
+    {
+        std::lock_guard<std::mutex> hold(mLock);
+        mOn = false;
+        for (const Frame &f : mFrames) mUsed.push_back(f.description);
+        mFrames.clear();
+        mUsedCame.notify_all();
+        mCame.notify_all();
+    }
+    if (mReturner.joinable()) mReturner.join();
+    for (const auto &m : mMappings) munmap(m.second.data, m.second.size);
+    mMappings.clear();
+}
+
+void VideoPictures::arrive(const camera_memory_t *data, unsigned index) {
+    typedef android::VideoNativeHandleMetadata Description;
+    if (!data || !data->data || data->size < (index + 1) * sizeof(Description)) return;
+    const Description *d = (const Description *)data->data + index;
+    const native_handle_t *h = d->pHandle;
+    /* the driver's handle: the buffer, where the picture starts in it, its bytes */
+    const bool good = h && h->numFds >= 1 && h->numInts >= 2 && h->data[1] == 0;
+    std::lock_guard<std::mutex> hold(mLock);
+    if (mOn) mFrames.push_back({d, good ? h->data[0] : -1, good ? (size_t)h->data[2] : 0});
+    mCame.notify_all();
+}
+
+/*
+ * Brief: lets the driver have pictures again.
+ * Params: used - what came with them.
+ * Returns: nothing, that happens later.
+ */
+void VideoPictures::giveBack(const std::vector<const void *> &used) {
+    std::lock_guard<std::mutex> hold(mLock);
+    mUsed.insert(mUsed.end(), used.begin(), used.end());
+    mUsedCame.notify_all();
+}
+
+/* Brief: the life of the thread that gives pictures back. Params: none. Returns: after stop(), when all are back. */
+void VideoPictures::returnThem() {
+    std::unique_lock<std::mutex> hold(mLock);
+    while (true) {
+        mUsedCame.wait(hold, [this] { return !mUsed.empty() || !mOn; });
+        if (mUsed.empty()) return;
+        const void *frame = mUsed.front();
+        mUsed.pop_front();
+        hold.unlock();
+        mRelease(frame);
+        hold.lock();
+    }
+}
+
+void VideoPictures::rest() {
+    std::vector<const void *> late;
+    {
+        std::lock_guard<std::mutex> hold(mLock);
+        while (mFrames.size() > 1) {
+            late.push_back(mFrames.front().description);
+            mFrames.pop_front();
+        }
+    }
+    if (!late.empty()) giveBack(late);
+}
+
+/*
+ * Brief: finds the buffer of a picture in our memory, or maps it. The driver uses the same few again and again.
+ * Params: frame - the picture.
+ * Returns: its address, NULL if it can't be mapped.
+ */
+uint8_t *VideoPictures::map(const Frame &frame) {
+    struct stat s;
+    if (fstat(frame.fd, &s)) return nullptr;
+    /* All buffers have the same inode in old kernels; then only the descriptor tells them apart. */
+    Mapping &m = mMappings[(uint64_t)s.st_ino << 32 | (uint32_t)frame.fd];
+    if (m.data && m.size == frame.size) return m.data;
+    if (m.data) munmap(m.data, m.size);
+    void *data = mmap(nullptr, frame.size, PROT_READ, MAP_SHARED, frame.fd, 0);
+    m = {data == MAP_FAILED ? nullptr : (uint8_t *)data, frame.size};
+    return m.data;
+}
+
+bool VideoPictures::next(int ms, const std::function<void(const Picture &)> &use) {
+    std::vector<const void *> late;
+    Frame frame;
+    {
+        std::unique_lock<std::mutex> hold(mLock);
+        if (!mCame.wait_for(hold, std::chrono::milliseconds(ms), [this] { return !mFrames.empty() || !mOn; }) || mFrames.empty())
+            return false;
+        frame = mFrames.back();
+        mFrames.pop_back();
+        for (const Frame &f : mFrames) late.push_back(f.description);
+        mFrames.clear();
+    }
+    if (!late.empty()) giveBack(late);
+    /* As the video encoder wants it: rows of a multiple of 128 bytes, the colors after a multiple of 32 rows. */
+    const int stride = (mWidth + 127) & ~127, rows = (mHeight + 31) & ~31;
+    uint8_t *data = frame.size >= (size_t)stride * rows * 3 / 2 ? map(frame) : nullptr;
+    if (data) {
+        IonFlush flush = {nullptr, frame.fd, data, 0, (unsigned int)frame.size};
+        IonCustom custom = {(unsigned int)kIonInvalidate, (unsigned long)&flush};
+        if (ioctl(mIon, kIonCustom, &custom)) ALOGE("can't look at a picture of the video: %s", strerror(errno));
+        Picture picture;
+        picture.y = data;
+        picture.uv = data + stride * rows;
+        picture.yStride = picture.uvStride = stride;
+        picture.width = mWidth;
+        picture.height = mHeight;
+        picture.vFirst = false;
+        use(picture);
+    }
+    giveBack({frame.description});
+    return data != nullptr;
 }
 
 }  // namespace camera3

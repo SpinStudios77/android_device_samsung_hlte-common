@@ -50,7 +50,7 @@ namespace camera3 {
 /* Requests that may wait for their picture; then the camera service has to wait. */
 static constexpr size_t kMostWaiting = 4;
 /* The same for photos: they take long, and closing the camera has to wait for all of them. */
-static constexpr size_t kMostPhotos = 2;
+static constexpr size_t kMostPhotos = 1;
 /* How long to look whether another photo follows, in ms. */
 static constexpr int kFollows = 20;
 /* Buffers of a stream that may be on their way at the same time. */
@@ -59,6 +59,8 @@ static constexpr uint32_t kMostBuffers = 6;
  * The live picture takes that long to start at most, and a photo until it is there, in ms. The shutter comes after 0.1 to 0.3 s;
  * with several photos in a row, the driver sometimes forgets to say so.
  */
+static constexpr int64_t kSlowPace = 45000000;    /* for 15 pictures per second, ns after the last picture */
+static constexpr int kVideoWait = 45, kLateWait = 8000;     /* for the video's picture, and a photo during a video */
 static constexpr int kPictureWait = 4000, kShutterWait = 500, kPhotoWait = 15000;
 /*
  * Pictures after the start, or after a change by the app, until the exposure is right: that many if the helper says nothing. Else
@@ -173,6 +175,13 @@ class Device {
     void answerPicture(Request *r);
     void answerPhoto(Request *r);
     void holdFocus();
+    void startRecording();
+    void stopRecording();
+    bool forVideo(const camera3_stream_buffer_t &buffer) const;
+    void answerLive(Request *r);
+    int64_t onBeat(int64_t time);
+    bool finishLate(const std::vector<uint8_t> &jpeg, bool stale);
+    void waitForLate(int ms);
     void refuse(Request *r);
     void lost(uint32_t number, const std::vector<camera3_stream_buffer_t> &buffers);
     bool dead();
@@ -189,7 +198,7 @@ class Device {
 
     static void notifyFromOld(int32_t what, int32_t a, int32_t b, void *user);
     static void dataFromOld(int32_t what, const camera_memory_t *data, unsigned index, camera_frame_metadata_t *, void *user);
-    static void videoFromOld(int64_t, int32_t, const camera_memory_t *, unsigned, void *) {}
+    static void videoFromOld(int64_t time, int32_t what, const camera_memory_t *data, unsigned index, void *user);
     static camera_memory_t *memoryForOld(int fd, size_t size, unsigned count, void *user);
 
     camera3_device_t mBase;     /* has to be the first */
@@ -207,10 +216,14 @@ class Device {
     std::atomic<bool> mFlushing{false};     /* also looked at while waiting for the driver */
     bool mEnd = false;
     Size mLive{0, 0}, mPhoto{0, 0};     /* of the live picture and of photos; no photos if 0 */
+    Size mFilm{0, 0};           /* of the largest video */
     bool mVideo = false;        /* one of the streams is a video */
+    std::vector<const camera3_stream_t *> mVideoStreams;     /* these */
 
     /* only for the worker, and for configure() while it has nothing to do */
     PreviewWindow mWindow;
+    VideoPictures mVideoPictures;
+    bool mRecording = false;    /* the driver delivers pictures for the video, too */
     CameraParameters mParams;
     std::string mSent;          /* the settings that the driver has */
     std::shared_ptr<const CameraMetadata> mApplied;     /* kept, or another one could get the same address */
@@ -222,6 +235,7 @@ class Device {
     std::vector<int32_t> mExposureWish;     /* what the app wants from the automatic exposure */
     int mPreparing = 0;         /* pictures until a photo is prepared */
     int64_t mLastTime = 0, mFrame = 33333333;
+    int64_t mBeat = 33333333;   /* time between two pictures of the sensor while a video runs */
     bool mSteady = false;       /* the driver is set up for videos, to keep the pace in the dark */
     int mFocusMode = -1;        /* of the last request */
     bool mLocked = false, mLockWaits = false;   /* the exposure is locked, or will be when there is one */
@@ -241,6 +255,15 @@ class Device {
     bool mBroken = false;       /* the driver has lost the camera program */
     bool mToldBroken = false;   /* and the app knows */
     std::vector<uint8_t> mJpeg;
+    /* A photo during a video, which the driver delivers while the video goes on. */
+    struct Late {
+        bool pending = false, delivering = false;
+        uint32_t number = 0;
+        std::vector<camera3_stream_buffer_t> photos;
+        std::shared_ptr<const CameraMetadata> settings;
+        States states;
+        int64_t since = 0;
+    } mLate;
     std::atomic<uint8_t> mFocus{ANDROID_CONTROL_AF_STATE_INACTIVE};
     std::atomic<bool> mSearching{false};    /* the app has asked for a search that isn't over */
 
@@ -296,10 +319,21 @@ void Device::notifyFromOld(int32_t what, int32_t a, int32_t b, void *user) {
 void Device::dataFromOld(int32_t what, const camera_memory_t *data, unsigned, camera_frame_metadata_t *, void *user) {
     if (what != CAMERA_MSG_COMPRESSED_IMAGE) return;
     Device *d = (Device *)user;
+    const uint8_t *photo = data ? (const uint8_t *)data->data : nullptr;
+    if (d->finishLate(photo ? std::vector<uint8_t>(photo, photo + data->size) : std::vector<uint8_t>(), false)) return;
     std::lock_guard<std::mutex> hold(d->mOldLock);
-    if (data && data->data) d->mJpeg.assign((const uint8_t *)data->data, (const uint8_t *)data->data + data->size);
+    if (photo) d->mJpeg.assign(photo, photo + data->size);
     d->mHavePhoto = true;
     d->mOldSaid.notify_all();
+}
+
+/*
+ * Brief: a picture of the driver's video stream.
+ * Params: time - ns; what - CAMERA_MSG_...; data/index - where it is described; user - the device.
+ * Returns: nothing.
+ */
+void Device::videoFromOld(int64_t, int32_t what, const camera_memory_t *data, unsigned index, void *user) {
+    if (what == CAMERA_MSG_VIDEO_FRAME) ((Device *)user)->mVideoPictures.arrive(data, index);
 }
 
 /*
@@ -403,8 +437,9 @@ Device::~Device() {
  */
 int Device::configure(camera3_stream_configuration_t *list) {
     if (!list || !list->num_streams || list->operation_mode != CAMERA3_STREAM_CONFIGURATION_NORMAL_MODE) return -EINVAL;
-    Size live{0, 0}, photo{0, 0};
+    Size live{0, 0}, photo{0, 0}, film{0, 0};
     bool video = false;
+    std::vector<const camera3_stream_t *> videos;
     for (uint32_t i = 0; i < list->num_streams; i++) {
         camera3_stream_t *s = list->streams[i];
         const int width = (int)s->width, height = (int)s->height;
@@ -419,9 +454,17 @@ int Device::configure(camera3_stream_configuration_t *list) {
             s->usage = GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
             s->max_buffers = 2;
         } else if (s->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED || s->format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
-            if (!among(mInfo->video)) return -EINVAL;
-            if (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) video = true;
-            if ((int64_t)width * height > (int64_t)live.width * live.height) live = {width, height};
+            const bool large = among(mInfo->film);
+            if (!large && !among(mInfo->video)) return -EINVAL;
+            if (large || (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)) {
+                video = true;
+                videos.push_back(s);
+                if (width * height > film.width * film.height) film = {width, height};
+            }
+            if (large)
+                live = {1920, 1080};
+            else if (width * height > live.width * live.height)
+                live = {width, height};
             s->usage = GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
             s->max_buffers = kMostBuffers;
         } else {
@@ -439,12 +482,14 @@ int Device::configure(camera3_stream_configuration_t *list) {
     stopPreview();
     mLive = live;
     mPhoto = photo;
+    mFilm = film;
     mVideo = video;
+    mVideoStreams = videos;
     mSettings.reset();
     mApplied.reset();
     mLocked = false;
     mHeldFocus = -1;
-    ALOGI("live picture %dx%d, photos %dx%d%s", live.width, live.height, photo.width, photo.height, video ? ", video" : "");
+    ALOGI("live picture %dx%d, photos %dx%d, video %dx%d", live.width, live.height, photo.width, photo.height, film.width, film.height);
     return 0;
 }
 
@@ -507,6 +552,9 @@ int Device::flush() {
         mOldSaid.notify_all();
     }
     mDone.wait(hold, [this] { return mRequests.empty() && !mBusy; });
+    hold.unlock();
+    waitForLate(kLateWait / 4);
+    hold.lock();
     mFlushing = false;
     return 0;
 }
@@ -637,7 +685,9 @@ void Device::work() {
             }
             if (r.photo && (mQuick || mManual.time >= 0)) holdFocus();
             waitForExposure(r);
-            if (r.photo)
+            if (r.photo && mRecording)
+                answerLive(&r);
+            else if (r.photo)
                 answerPhoto(&r);
             else
                 answerPicture(&r);
@@ -675,8 +725,9 @@ bool Device::startPreview(const Request &r) {
     mParams.setPreviewSize(mLive.width, mLive.height);
     /* It refuses all settings if it doesn't know the size for videos. */
     const char *known = mParams.get(CameraParameters::KEY_SUPPORTED_VIDEO_SIZES);
-    const std::string size = "," + std::to_string(mLive.width) + "x" + std::to_string(mLive.height) + ",";
-    if (known && ("," + std::string(known) + ",").find(size) != std::string::npos) mParams.setVideoSize(mLive.width, mLive.height);
+    const Size wanted = mVideo ? mFilm : mLive;
+    const std::string size = "," + std::to_string(wanted.width) + "x" + std::to_string(wanted.height) + ",";
+    if (known && ("," + std::string(known) + ",").find(size) != std::string::npos) mParams.setVideoSize(wanted.width, wanted.height);
     if (mPhoto.width) mParams.setPictureSize(mPhoto.width, mPhoto.height);
     mSteady = mVideo || (!mPhoto.width && steadyPace(*r.settings));
     mParams.set(CameraParameters::KEY_RECORDING_HINT, mSteady ? CameraParameters::TRUE : CameraParameters::FALSE);
@@ -695,6 +746,7 @@ bool Device::startPreview(const Request &r) {
         return false;
     }
     mPreview = true;
+    if (mVideo) startRecording();
     mPictures = mSince = mSame = 0;
     mFocusMode = -1;
     mExposureSeen.clear();
@@ -704,10 +756,122 @@ bool Device::startPreview(const Request &r) {
 /* Brief: ends the live picture. Params: none. Returns: nothing. */
 void Device::stopPreview() {
     if (!mPreview) return;
+    stopRecording();
     mPreview = false;
     mOld->ops->stop_preview(mOld);
     mOld->ops->set_preview_window(mOld, nullptr);
     mWindow.drop();
+}
+
+/*
+ * Brief: starts the driver's video stream next to the live picture. Its pictures have less noise in dim light (VideoDenoise.cpp), and
+ *        only while it runs, a photo doesn't stop the live picture. Without it, the video is made of the live picture.
+ * Params: none.
+ * Returns: nothing, see mRecording.
+ */
+void Device::startRecording() {
+    int width = 0, height = 0;
+    mParams.getVideoSize(&width, &height);
+    if (!mInfo->manual || width != mFilm.width || height != mFilm.height) return;
+    mVideoPictures.start(width, height, [this](const void *frame) { mOld->ops->release_recording_frame(mOld, frame); });
+    if (mOld->ops->store_meta_data_in_buffers(mOld, 1) == 0) {
+        mOld->ops->enable_msg_type(mOld, CAMERA_MSG_VIDEO_FRAME);
+        mRecording = mOld->ops->start_recording(mOld) == 0;
+    }
+    if (mRecording) return;
+    ALOGW("no video stream, the video is made of the live picture");
+    mOld->ops->disable_msg_type(mOld, CAMERA_MSG_VIDEO_FRAME);
+    mVideoPictures.stop();
+}
+
+/* Brief: ends the video stream if there is one, after a photo that is still on its way. Params: none. Returns: nothing. */
+void Device::stopRecording() {
+    if (!mRecording) return;
+    waitForLate(kLateWait / 4);
+    mRecording = false;
+    mVideoPictures.stop();
+    mOld->ops->disable_msg_type(mOld, CAMERA_MSG_VIDEO_FRAME);
+    mOld->ops->stop_recording(mOld);
+}
+
+/** @param buffer of the app  @return whether it belongs to a video */
+bool Device::forVideo(const camera3_stream_buffer_t &buffer) const {
+    return std::find(mVideoStreams.begin(), mVideoStreams.end(), buffer.stream) != mVideoStreams.end();
+}
+
+/*
+ * Brief: gives the app a photo that was taken during a video.
+ * Params: jpeg - the photo, empty if there is none; stale - only if it is overdue.
+ * Returns: whether one was expected.
+ */
+bool Device::finishLate(const std::vector<uint8_t> &jpeg, bool stale) {
+    Late late;
+    {
+        std::lock_guard<std::mutex> hold(mOldLock);
+        if (!mLate.pending || mLate.delivering || (stale && now() - mLate.since < kLateWait * 1000000LL)) return false;
+        mLate.delivering = true;
+        late = mLate;
+    }
+    std::vector<uint8_t> photo = jpeg;
+    const camera_metadata_ro_entry small = late.settings->find(ANDROID_JPEG_THUMBNAIL_SIZE);
+    if (!photo.empty()) completeExif(&photo, late.states.time, late.states.iso, small.count != 2 || (small.data.i32[0] > 0 && small.data.i32[1] > 0));
+    for (camera3_stream_buffer_t &b : late.photos) fillPhoto(&b, photo);
+    lost(late.number, late.photos);
+    answer(late.number, nullptr, late.photos);
+    ALOGI("photo during the video: %d ms, %zu bytes", (int)((now() - late.since) / 1000000), photo.size());
+    std::lock_guard<std::mutex> hold(mOldLock);
+    mLate.pending = mLate.delivering = false;
+    mLate.photos.clear();
+    mOldSaid.notify_all();
+    return true;
+}
+
+/*
+ * Brief: waits for a photo that was taken during the video, and gives it up if it takes too long.
+ * Params: ms - how long to wait at most.
+ * Returns: nothing; none is on its way any more.
+ */
+void Device::waitForLate(int ms) {
+    {
+        std::unique_lock<std::mutex> hold(mOldLock);
+        if (mOldSaid.wait_for(hold, std::chrono::milliseconds(ms), [this] { return !mLate.pending || mBroken; }) && !mLate.pending) return;
+        if (mLate.delivering) {
+            mOldSaid.wait(hold, [this] { return !mLate.pending; });
+            return;
+        }
+    }
+    ALOGW("the photo during the video didn't come");
+    mOld->ops->cancel_picture(mOld);
+    finishLate({}, false);
+}
+
+/*
+ * Brief: answers a request for a photo while a video runs: the driver takes it without stopping, and delivers it later.
+ * Params: r - the request; its other buffers get the next picture, as always.
+ * Returns: nothing.
+ */
+void Device::answerLive(Request *r) {
+    waitForLate(kLateWait);
+    std::vector<camera3_stream_buffer_t> photos, others;
+    for (const camera3_stream_buffer_t &b : r->buffers) (b.stream->format == HAL_PIXEL_FORMAT_BLOB ? photos : others).push_back(b);
+    {
+        const States present = states();
+        std::lock_guard<std::mutex> hold(mOldLock);
+        mLate.pending = true;
+        mLate.delivering = false;
+        mLate.number = r->number;
+        mLate.photos = photos;
+        mLate.settings = r->settings;
+        mLate.states = present;
+        mLate.since = now();
+    }
+    const bool taken = mOld->ops->take_picture(mOld) == 0;
+    r->buffers = others;
+    answerPicture(r);
+    if (!taken) {
+        ALOGE("the driver doesn't take a photo during the video");
+        finishLate({}, false);
+    }
 }
 
 /*
@@ -725,7 +889,17 @@ void Device::apply(const Request &r) {
         mApplied = r.settings;
         exposureChanges(s);
         const Manual m = wished(s);
+        const CameraParameters before = mParams;
         translate(*mInfo, s, &mParams, m.time >= 0);
+        /* During a video, the driver still needs them for the last photo, and is busy with it. */
+        if (mRecording && !r.photo) keepPhotoSettings(before, &mParams);
+        if (mRecording && r.photo) {
+            /* The video goes on, so its pace stays, and so does the way in which the focus follows. */
+            const char *pace = before.get(CameraParameters::KEY_PREVIEW_FPS_RANGE), *old = before.get(CameraParameters::KEY_FOCUS_MODE),
+                       *focus = mParams.get(CameraParameters::KEY_FOCUS_MODE);
+            if (pace) mParams.set(CameraParameters::KEY_PREVIEW_FPS_RANGE, pace);
+            if (old && focus && !strncmp(old, "continuous", 10) && !strncmp(focus, "continuous", 10)) mParams.set(CameraParameters::KEY_FOCUS_MODE, old);
+        }
         send(false);
         setManual(m, false);
         setPace(&s);
@@ -786,10 +960,10 @@ bool Device::otherPace(const Request &r) {
 void Device::setPace(const CameraMetadata *settings) {
     if (!mInfo->manual) return;
     std::string longest;
-    if (settings && !steadyPace(*settings)) {
+    if (settings) {
         const camera_metadata_ro_entry e = settings->find(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
         /* A picture takes a little longer than its exposure. */
-        if (e.count == 2 && e.data.i32[0] > 7) longest = std::to_string((int)lround(256 * log2(e.data.i32[0])) + 16);
+        if (e.count == 2 && e.data.i32[0] > 7 && e.data.i32[0] < 24) longest = std::to_string((int)lround(256 * log2(e.data.i32[0])) + 16);
     }
     if (settings && longest == mLongestSet) return;
     property_set(kLongestExposure, longest.c_str());
@@ -1018,19 +1192,57 @@ bool Device::fillPhoto(camera3_stream_buffer_t *buffer, const std::vector<uint8_
 }
 
 /*
+ * Brief: the time of a picture on the beat of the sensor. While a video runs, the sensor takes a picture every 33 ms, but the driver says
+ *        when it was done with it, up to 10 ms earlier or later; the video would judder.
+ * Params: time - what the driver says, ns.
+ * Returns: the time for the app, ns.
+ */
+int64_t Device::onBeat(int64_t time) {
+    if (!mSteady || !mLastTime || time <= mLastTime) return time;
+    /* Pictures may be missing in between. */
+    const int64_t count = std::max<int64_t>(1, (time - mLastTime + mBeat / 2) / mBeat), expected = mLastTime + count * mBeat;
+    const int64_t late = time - expected;
+    if (count > 8 || std::abs(late) > mBeat / 2) return time;
+    mBeat = std::clamp<int64_t>(mBeat + late / count / 64, 32800000, 33900000);
+    return expected + late / 8;
+}
+
+/*
  * Brief: answers a request with the next picture of the live picture.
  * Params: r - the request.
  * Returns: nothing.
  */
 void Device::answerPicture(Request *r) {
     int64_t taken = 0;
-    const bool any = mWindow.next(kPictureWait, [&](const Picture &picture, int64_t time) {
-        taken = std::max(time, mLastTime + 1);
+    /* The driver can't make 15 per second in good light, but every second picture does. */
+    const camera_metadata_ro_entry pace = r->settings->find(ANDROID_CONTROL_AE_TARGET_FPS_RANGE);
+    const bool slow = pace.count == 2 && pace.data.i32[1] < 24;
+    bool early = false;
+    const auto fillAll = [&](bool videos, const Picture &picture) {
+        for (camera3_stream_buffer_t &b : r->buffers)
+            if ((mRecording && forVideo(b)) == videos) fill(&b, picture);
+    };
+    const bool films = mRecording && std::any_of(r->buffers.begin(), r->buffers.end(), [this](const camera3_stream_buffer_t &b) { return forVideo(b); });
+    const auto answerWith = [&](const Picture &picture, int64_t time) {
+        early = slow && time > mLastTime && time - mLastTime < kSlowPace;
+        if (early) return;
+        taken = std::max(onBeat(time), mLastTime + 1);
         if (mLastTime && taken - mLastTime < 500000000) mFrame = frameDuration(std::clamp<int64_t>(taken - mLastTime, 16000000, 200000000));
         mLastTime = taken;
         tell(r->number, taken);
-        for (camera3_stream_buffer_t &b : r->buffers) fill(&b, picture);
-    });
+        fillAll(false, picture);
+        /* A picture of the video stream if there is one in time, else the live picture. */
+        if (films && !mVideoPictures.next(kVideoWait, [&](const Picture &video) { fillAll(true, video); })) fillAll(true, picture);
+    };
+    bool any = mWindow.next(kPictureWait, answerWith);
+    while (any && early) {
+        watchExposure();
+        any = mWindow.next(kPictureWait, answerWith);
+    }
+    if (mRecording) {
+        mVideoPictures.rest();
+        finishLate({}, true);
+    }
     if (!any) {
         ALOGE("no picture for %d ms, starting the live picture again", kPictureWait);
         refuse(r);
