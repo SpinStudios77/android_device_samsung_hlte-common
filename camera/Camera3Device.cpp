@@ -71,11 +71,6 @@ static constexpr int kSettled = 12, kEarliest = 10, kSame = 8, kLatest = 40, kSa
 static constexpr int kPrepare = 3;
 /* Pictures after a new exposure was set that still have the old one, measured, and how long to wait for the helper at most. */
 static constexpr int kExposureLate = 3, kExposureWait = 12;
-/*
- * For a locked exposure with another compensation, in the helper's units: a step of the compensation, the longest time while the
- * gain can still grow (1/30 s), the longest time of all (1/8 s), and the gains for ISO 100 and 6000.
- */
-static constexpr int kCompensationStep = 128, kUsualTime = 1256, kLongestTime = 768, kLeastGain = 1188, kMostGain = 2700;
 
 /** @return the time in ns as the pictures count it */
 static int64_t now() {
@@ -84,8 +79,8 @@ static int64_t now() {
     return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
-/* What the helpers report: "time gain" of the exposure, and where the lens is, in 1/1000 of its way. */
-static constexpr char kExposure[] = "camera.meter.now", kFocusAt[] = "camera.focus.now";
+/* Where the lens is, in 1/1000 of its way, reported by FocusHelper.cpp. */
+static constexpr char kFocusAt[] = "camera.focus.now";
 
 /* A property that is read for each picture: only looks at its text when it has changed. */
 class Property {
@@ -380,7 +375,6 @@ Device::Device(const hw_module_t *module, const Info *info, camera_device_t *old
     mOld->ops->set_callbacks(mOld, notifyFromOld, dataFromOld, videoFromOld, memoryForOld, this);
     setManual(Manual(), true);
     setPace(nullptr);
-    if (mInfo->manual) property_set(kReport, "1");
     mWorker = std::thread(&Device::work, this);
 }
 
@@ -395,7 +389,6 @@ Device::~Device() {
     stopPreview();
     setManual(Manual(), true);
     setPace(nullptr);
-    if (mInfo->manual) property_set(kReport, "");
     mOld->ops->disable_msg_type(mOld, CAMERA_MSG_ALL_MSGS);
     mOld->ops->set_preview_window(mOld, nullptr);
     mOld->ops->release(mOld);
@@ -834,26 +827,9 @@ Manual Device::wished(const CameraMetadata &settings) {
         mLockGain = gain;
         mLockCompensation = mCompensation;
     }
-    /* Darker: less gain first, then a shorter time. Brighter: time up to the usual one, gain, and only then a longer time. */
     m.time = mLockTime;
     m.gain = mLockGain;
-    int more = (compensation - mLockCompensation) * kCompensationStep;
-    if (more < 0) {
-        const int less = std::min(-more, std::max(0, m.gain - kLeastGain));
-        m.gain -= less;
-        m.time += -more - less;
-    } else {
-        const auto longer = [&](int limit) {
-            const int part = std::min(more, std::max(0, m.time - limit));
-            m.time -= part;
-            more -= part;
-        };
-        longer(kUsualTime);
-        const int part = std::min(more, std::max(0, kMostGain - m.gain));
-        m.gain += part;
-        more -= part;
-        longer(kLongestTime);
-    }
+    shiftExposure(compensation - mLockCompensation, &m.time, &m.gain);
     return m;
 }
 

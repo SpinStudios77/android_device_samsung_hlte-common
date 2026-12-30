@@ -7,6 +7,7 @@
 
 #define LOG_TAG "Camera3"
 
+#include "Camera3Device.h"
 #include "Camera3Info.h"
 
 #include <hardware/camera3.h>
@@ -87,6 +88,28 @@ static const Mode kFlicker[] = {
 
 /* The library for the exposure counts both in 1/256 powers of two: this is the gain for ISO 100. */
 static constexpr int kGain100 = 1188;
+
+void shiftExposure(int steps, int *time, int *gain) {
+    /* A half step, the usual time (1/30 s), the longest (1/8 s), and the gains for ISO 100 and 6000. */
+    static constexpr int kStep = 128, kUsualTime = 1256, kLongestTime = 768, kMostGain = 2700;
+    int more = steps * kStep;
+    if (more < 0) {
+        const int less = std::min(-more, std::max(0, *gain - kGain100));
+        *gain -= less;
+        *time += -more - less;
+        return;
+    }
+    const auto longer = [&](int limit) {
+        const int part = std::min(more, std::max(0, *time - limit));
+        *time -= part;
+        more -= part;
+    };
+    longer(kUsualTime);
+    const int part = std::min(more, std::max(0, kMostGain - *gain));
+    *gain += part;
+    more -= part;
+    longer(kLongestTime);
+}
 
 int64_t exposureTime(int time) {
     return (int64_t)(1e9 * exp2(-time / 256.0));

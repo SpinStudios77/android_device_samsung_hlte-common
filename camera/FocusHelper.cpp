@@ -28,30 +28,6 @@
 
 namespace {
 
-/* "1" while an app with the camera2 interface wants to know the present values (set by Camera3Device.cpp). */
-const char REPORT_PROP[] = "camera.helper.report";
-
-/*
- * Brief: whether the present values have to be reported.
- * Params: none.
- * Returns: true if so.
- */
-bool reports() {
-    static const prop_info *info = nullptr;
-    static uint32_t serial = ~0u;
-    static bool wanted = false;
-    if (!info && !(info = __system_property_find(REPORT_PROP)))
-        return false;
-    const uint32_t now = __system_property_serial(info);
-    if (now != serial) {
-        serial = now;
-        __system_property_read_callback(info, [](void *, const char *, const char *text, uint32_t) {
-            wanted = *text == '1';
-        }, nullptr);
-    }
-    return wanted;
-}
-
 /* The camera program uses a copy named after the camera module, which this library replaces; this one is the same. */
 const char REAL_LIBRARY[] = "/system/vendor/lib/libTsAf.so";
 
@@ -209,8 +185,6 @@ int fixed() {
  * Returns: nothing.
  */
 void tell(int far, int near, double time) {
-    if (!reports())
-        return;
     int at = (value(LENS) - far) * WAY / (near - far);
     at = at < 0 ? 0 : at > WAY ? WAY : at;
     if (abs(at - s.told) < 5 || time - s.toldAt < TELL_MS / 1000.0)

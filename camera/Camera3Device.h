@@ -15,10 +15,10 @@ static constexpr char kQuick[] = "camera2-quick";
 
 /*
  * Orders for ExposureHelper.cpp and FocusHelper.cpp in the camera program: "time gain" of a fixed exposure, the longest exposure
- * time, the place of the focus, and "1" to report the present values. Empty: everything is automatic.
+ * time, and the place of the focus. Empty: everything is automatic. ExposureHelper.cpp reports the present "time gain".
  */
 static constexpr char kManualExposure[] = "camera.meter.manual", kLongestExposure[] = "camera.meter.longest";
-static constexpr char kManualFocus[] = "camera.focus.fixed", kReport[] = "camera.helper.report";
+static constexpr char kManualFocus[] = "camera.focus.fixed", kExposure[] = "camera.meter.now";
 
 /** Opens a camera the old way. @param name its number  @param device receives a camera_device_t  @return 0 or an error */
 typedef int (*OpenOld)(const hw_module_t *module, const char *name, hw_device_t **device);
@@ -36,5 +36,15 @@ int open(const hw_module_t *module, const char *name, hw_device_t **device, Open
 
 /** @param id number of the camera  @return what it tells the apps about itself, nullptr if there is no such camera */
 const camera_metadata_t *characteristics(int id);
+
+/**
+ * Another exposure compensation for a locked exposure. Darker: less gain first, then a shorter time. Brighter: time up to the
+ * usual 1/30 s, gain, and only then a longer time.
+ *
+ * @param steps how many half exposure steps brighter, negative for darker
+ * @param time the exposure time as the helper counts it, changed
+ * @param gain the gain, changed
+ */
+void shiftExposure(int steps, int *time, int *gain);
 
 }  // namespace camera3

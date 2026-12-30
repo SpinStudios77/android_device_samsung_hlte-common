@@ -56,6 +56,7 @@
 #include <CameraParameters.h>
 
 #include "Camera3Device.h"
+#include "Camera3Pictures.h"
 #include "HdrFusion.h"
 #include "VideoDenoise.h"
 
@@ -94,6 +95,7 @@ static int camera_get_camera_info(int camera_id, struct camera_info *info);
 static int camera_send_command(struct camera_device * device, int32_t cmd,
                 int32_t arg1, int32_t arg2);
 int camera_set_parameters(struct camera_device * device, const char *params);
+static bool set_up_for(struct camera_device *device, bool video);
 static int camera_module_set_callbacks(const camera_module_callbacks_t *callbacks);
 static int camera_set_torch_mode(const char *camera_id, bool enabled);
 
@@ -332,6 +334,7 @@ struct PhotoNr {
     bool busy = false;       /* the worker is processing one (later ones pass untouched) */
     int quality = 95;        /* jpeg-quality of the pending photo */
     bool front = false;      /* it is from the front camera */
+    bool bare = false;       /* the app wants no thumbnail in it */
     std::thread worker;
 };
 static PhotoNr gPhotoNr;
@@ -791,6 +794,17 @@ static bool gHdrSeries = false;    /* the HDR mode takes HDR_SERIES pictures, no
 static bool gNightSeries = false;  /* the night mode takes a series with a dark picture, too */
 static bool gBurst = false;     /* the HAL is set up for a burst that the app didn't ask for */
 static bool gFocusing = false;  /* the app has the back camera focus, or holds the focus */
+static bool gVideoUnsaid = false;   /* the back camera records, but the app's parameters don't say so, see set_up_for() */
+static bool gStaleSize = false;     /* the driver still has the sizes from before, see other_size() */
+/* The exposure of the back camera while the app has locked it, as ExposureHelper.cpp counts it, see hold_exposure(). */
+static struct {
+    std::mutex lock;
+    bool held = false;
+    bool waits = false;         /* the app wants it, but there is no exposure yet */
+    unsigned number = 0;        /* counts what is waited for, see lock_later() */
+    int time = 0, gain = 0, compensation = 0;
+} gExposureLock;
+static int64_t gPreviewBegan = 0;   /* when the preview of the back camera started, see now_ms() */
 static std::string gAppScene;   /* the app's mode, if the HAL takes a normal photo instead, for the flash */
 
 static char *camera_fixup_getparams(int id, const char *settings)
@@ -865,8 +879,15 @@ static char *camera_fixup_getparams(int id, const char *settings)
         /* The app's flash mode, see send_parameters(). */
         CameraParameters app;
         app.unflatten(android::String8(id == 0 ? gAppParams.c_str() : ""));
-        if (app.get(CameraParameters::KEY_FLASH_MODE))
-            params.set(CameraParameters::KEY_FLASH_MODE, app.get(CameraParameters::KEY_FLASH_MODE));
+        const char *flash = app.get(CameraParameters::KEY_FLASH_MODE), *flashes = params.get(CameraParameters::KEY_SUPPORTED_FLASH_MODES);
+        if (flash && flashes && strstr(("," + std::string(flashes) + ",").c_str(), ("," + std::string(flash) + ",").c_str()))
+            params.set(CameraParameters::KEY_FLASH_MODE, flash);
+        /* The HAL forgets the places. */
+        for (const char *key : { CameraParameters::KEY_FOCUS_AREAS, CameraParameters::KEY_METERING_AREAS, CameraParameters::KEY_AUTO_EXPOSURE_LOCK })
+            if (app.get(key))
+                params.set(key, app.get(key));
+        if (id == 0 && gVideoUnsaid)
+            params.set(CameraParameters::KEY_RECORDING_HINT, CameraParameters::FALSE);
     }
 
     android::String8 strParams = params.flatten();
@@ -1037,6 +1058,86 @@ static ShotMode wanted_mode(const CameraParameters &params, int id, std::string 
     return SHOT_NORMAL;
 }
 
+/* The exposure control needs that long after the start of the preview until its values are those of this preview. */
+#define EXPOSURE_KNOWN_MS 700
+
+/*
+ * Brief: has ExposureHelper.cpp hold the exposure that it has reported last. gExposureLock.lock has to be held.
+ * Params: none.
+ * Returns: whether there was one.
+ */
+static bool lock_present_exposure()
+{
+    char text[PROPERTY_VALUE_MAX];
+    int time, gain;
+    property_get(camera3::kExposure, text, "");
+    if (sscanf(text, "%d %d", &time, &gain) != 2)
+        return false;
+    gExposureLock.held = true;
+    gExposureLock.waits = false;
+    gExposureLock.time = time;
+    gExposureLock.gain = gain;
+    property_set(camera3::kManualExposure, text);
+    ALOGI("exposure locked: %s", text);
+    return true;
+}
+
+/*
+ * Brief: locks the exposure in a moment, if the app wants that and the preview has just begun.
+ * Params: none.
+ * Returns: at once; a thread of its own waits.
+ */
+static void lock_later()
+{
+    std::lock_guard<std::mutex> hold(gExposureLock.lock);
+    if (!gExposureLock.waits)
+        return;
+    std::thread([number = ++gExposureLock.number] {
+        usleep(EXPOSURE_KNOWN_MS * 1000);
+        std::lock_guard<std::mutex> hold(gExposureLock.lock);
+        if (gExposureLock.waits && gExposureLock.number == number)
+            lock_present_exposure();
+    }).detach();
+}
+
+/*
+ * Brief: locks the exposure of the back camera through ExposureHelper.cpp if the app wants that. The HAL has a lock, too, but then
+ *        its autofocus never ends, a photo undoes it, and the compensation has no effect.
+ * Params: params - the app's parameters, changed for the HAL; normal - normal photos or videos, not HDR or night photos, which
+ *         need their own exposures and the HAL's lock; running - the preview runs.
+ * Returns: nothing; see gExposureLock.
+ */
+static void hold_exposure(CameraParameters &params, bool normal, bool running)
+{
+    const char *lock = params.get(CameraParameters::KEY_AUTO_EXPOSURE_LOCK);
+    const int compensation = params.getInt(CameraParameters::KEY_EXPOSURE_COMPENSATION);
+    std::unique_lock<std::mutex> hold(gExposureLock.lock);
+    if (!lock || strcmp(lock, CameraParameters::TRUE) || !normal) {
+        if (gExposureLock.held)
+            property_set(camera3::kManualExposure, "");
+        gExposureLock.held = gExposureLock.waits = false;
+        gExposureLock.compensation = compensation;
+        return;
+    }
+    params.set(CameraParameters::KEY_AUTO_EXPOSURE_LOCK, CameraParameters::FALSE);
+    if (!gExposureLock.held) {
+        if (!running || now_ms() - gPreviewBegan < EXPOSURE_KNOWN_MS || !lock_present_exposure()) {
+            const bool first = !gExposureLock.waits;
+            gExposureLock.waits = true;
+            gExposureLock.compensation = compensation;
+            hold.unlock();
+            if (running && first)
+                lock_later();
+        }
+        return;
+    }
+    int time = gExposureLock.time, gain = gExposureLock.gain;
+    camera3::shiftExposure(compensation - gExposureLock.compensation, &time, &gain);
+    char text[PROPERTY_VALUE_MAX];
+    snprintf(text, sizeof(text), "%d %d", time, gain);
+    property_set(camera3::kManualExposure, text);
+}
+
 /**
  * Turn the app's parameters into those for the HAL, and tell the HAL which kind of photo comes next.
  * @param device camera
@@ -1075,8 +1176,10 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     if (id == 0)
         expose_for(place ? params.get(CameraParameters::KEY_METERING_AREAS) : nullptr, !isVideo);
 
-    if (id == 0)
+    if (id == 0) {
         gAppParams = settings;
+        hold_exposure(params, want == SHOT_NORMAL, VENDOR_CALL(device, preview_enabled));
+    }
     setup_video(params, id, isVideo, VENDOR_CALL(device, msg_type_enabled, CAMERA_MSG_PREVIEW_FRAME) != 0);
 
     /*
@@ -1129,7 +1232,7 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     params.remove(camera3::kQuick);
     if (id == 0) {
         const char *iso = params.get("iso");
-        gSmart = !isVideo && !single && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
+        gSmart = !isVideo && !single && !gExposureLock.held && !gExposureLock.waits && want == SHOT_NORMAL && (!iso || !strcmp(iso, "auto")) &&
                  property_get_bool(STEADY_PROP, true);
         params.set(KEY_SHOT_MODE, gSmart ? SHOT_MODE_SMART : SHOT_MODE_NONE);
         params.set(KEY_ANTI_SHAKE, gSmart ? "1" : "0");
@@ -1364,6 +1467,17 @@ static int shot_iso(camera_device_t *vendor)
 }
 
 /*
+ * Brief: whether the app wants no small picture in its photos, that is, one with the size 0x0. The HAL and hdr::encodeJpeg() always
+ *        make one, so it has to be taken out then.
+ * Params: params - the app's parameters.
+ * Returns: true if so.
+ */
+static bool no_thumbnail(const CameraParameters &params)
+{
+    return params.getInt(CameraParameters::KEY_JPEG_THUMBNAIL_WIDTH) == 0 && params.getInt(CameraParameters::KEY_JPEG_THUMBNAIL_HEIGHT) == 0;
+}
+
+/*
  * Brief: worker of one multi-frame capture: HDR fuses the -2/0/+2 EV bracket,
  *        night averages the same-exposure burst as frames arrive; then encode a
  *        JPEG and send it to the app as the compressed image.
@@ -1580,6 +1694,11 @@ static void shot_worker()
         return;
     }
 
+    CameraParameters taken;
+    taken.unflatten(android::String8(settings.c_str()));
+    if (no_thumbnail(taken))
+        camera3::completeExif(&jpeg, 0, 0, false);
+
     camera_memory_t *mem = gUserGetMemory(-1, jpeg.size(), 1, gUserCameraDevice);
     if (!mem || !mem->data) {
         ALOGE("multi-frame capture: no memory for the JPEG");
@@ -1684,6 +1803,9 @@ static bool shot_take_frame(const camera_memory_t *data)
         gPhotoNr.pending = property_get_bool(PHOTO_NR_PROP, true);
         gPhotoNr.quality = gShot.quality;
         gPhotoNr.front = gShot.camera != 0;
+        CameraParameters taken;
+        taken.unflatten(android::String8(gShot.settings.c_str()));
+        gPhotoNr.bare = no_thumbnail(taken);
         return false;
     }
     hdr::Frame f;
@@ -1732,6 +1854,7 @@ static void photo_nr_arm(int id)
     gPhotoNr.pending = !video && property_get_bool(PHOTO_NR_PROP, true);
     gPhotoNr.quality = quality > 0 ? std::min(quality, QUALITY_MOST) : QUALITY_MOST;
     gPhotoNr.front = id != 0;
+    gPhotoNr.bare = no_thumbnail(params);
 }
 
 /*
@@ -1739,10 +1862,10 @@ static void photo_nr_arm(int id)
  *        re-encode it with the original EXIF and send it to the app. If any step
  *        fails, the original JPEG is sent unchanged.
  * Params: jpeg - the HAL's JPEG (moved in); quality - jpeg-quality to encode with; faces - it is from
- *         the front camera.
+ *         the front camera; bare - without a thumbnail.
  * Returns: nothing.
  */
-static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces)
+static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces, bool bare)
 {
     using clock = std::chrono::steady_clock;
     auto ms = [](clock::time_point a, clock::time_point b) {
@@ -1767,7 +1890,9 @@ static void photo_nr_worker(std::vector<uint8_t> jpeg, int quality, bool faces)
     auto t3 = clock::now();
     const int width = img.width, height = img.height;
     img = hdr::Frame();
-    const std::vector<uint8_t> &send = ok ? out : jpeg;
+    std::vector<uint8_t> &send = ok ? out : jpeg;
+    if (bare)
+        camera3::completeExif(&send, 0, 0, false);
     ALOGI("Photo NR: %dx%d, decode %lld ms, denoise %lld ms, encode %lld ms, %zu -> %zu bytes%s",
           width, height, ms(t0, t1), ms(t1, t2), ms(t2, t3), jpeg.size(), send.size(),
           ok ? "" : " (original sent)");
@@ -1808,7 +1933,7 @@ static bool photo_nr_take(const camera_memory_t *data)
         gPhotoNr.worker.join();  /* not busy: the previous one has finished */
     gPhotoNr.busy = true;
     gPhotoNr.worker = std::thread(photo_nr_worker, std::vector<uint8_t>(p, p + data->size),
-                                  gPhotoNr.quality, gPhotoNr.front);
+                                  gPhotoNr.quality, gPhotoNr.front, gPhotoNr.bare);
     return true;
 }
 
@@ -2311,6 +2436,9 @@ int camera_start_preview(struct camera_device * device)
     if (gSteady)
         send_parameters(device, fixed_set_params[0], true);
     int rv = start_vendor_preview(device);
+    gStaleSize = false;
+    gPreviewBegan = now_ms();
+    lock_later();
     if (rv != 0) {
         usleep(200000);
         rv = VENDOR_CALL(device, start_preview);
@@ -2373,6 +2501,14 @@ int camera_start_recording(struct camera_device * device)
     if(!device)
         return EINVAL;
 
+    if (CAMERA_ID(device) == 0 && !gAppParams.empty() && !VENDOR_CALL(device, recording_enabled)) {
+        CameraParameters app;
+        app.unflatten(android::String8(gAppParams.c_str()));
+        const char *hint = app.get(CameraParameters::KEY_RECORDING_HINT);
+        if (!hint || strcmp(hint, CameraParameters::TRUE))
+            gVideoUnsaid = set_up_for(device, true);
+    }
+
     {
         /* The noise reduction needs to know the size, and has no time for 60 pictures per second. */
         CameraParameters params;
@@ -2387,7 +2523,12 @@ int camera_start_recording(struct camera_device * device)
         if (least <= 30000 && property_get_bool(VIDEO_NR_PROP, true))
             gVideoNr.start(width, height);
     }
-    return VENDOR_CALL(device, start_recording);
+    const int rv = VENDOR_CALL(device, start_recording);
+    if (rv != 0 && gVideoUnsaid) {
+        gVideoUnsaid = false;
+        set_up_for(device, false);
+    }
+    return rv;
 }
 
 void camera_stop_recording(struct camera_device * device)
@@ -2399,8 +2540,14 @@ void camera_stop_recording(struct camera_device * device)
         return;
 
     VENDOR_CALL(device, stop_recording);
-    std::lock_guard<std::mutex> lock(gVideoNrLock);
-    gVideoNr.stop();
+    {
+        std::lock_guard<std::mutex> lock(gVideoNrLock);
+        gVideoNr.stop();
+    }
+    if (CAMERA_ID(device) == 0 && gVideoUnsaid) {
+        gVideoUnsaid = false;
+        set_up_for(device, false);
+    }
 }
 
 int camera_recording_enabled(struct camera_device * device)
@@ -2542,6 +2689,8 @@ int camera_take_picture(struct camera_device * device)
     else if (CAMERA_ID(device) == 0)
         finish_late_focus();
     int id = CAMERA_ID(device);
+    if (id == 0 && gStaleSize && VENDOR_CALL(device, preview_enabled) && !VENDOR_CALL(device, recording_enabled))
+        set_up_for(device, false);
     ShotMode mode = id < 2 ? gShotMode[id] : SHOT_NORMAL;
     int frames = mode == SHOT_HDR ? HDR_FRAMES : NIGHT_FRAMES;
     if (id == 0 && mode == SHOT_NORMAL) {
@@ -2592,6 +2741,81 @@ int camera_cancel_picture(struct camera_device * device)
     return VENDOR_CALL(device, cancel_picture);
 }
 
+/*
+ * Brief: starts the preview of the back camera again with the app's parameters, set up for a video or for photos. For apps that
+ *        begin to record without KEY_RECORDING_HINT: the HAL would do that itself, but fails while it is set up for photos made of
+ *        several pictures, and hangs then.
+ * Params: device - the back camera; video - for a video.
+ * Returns: whether that was possible; not while a callback is under way, see Quiet.
+ */
+static bool set_up_for(struct camera_device *device, bool video)
+{
+    CameraParameters app;
+    app.unflatten(android::String8(gAppParams.c_str()));
+    app.set(CameraParameters::KEY_RECORDING_HINT, video ? CameraParameters::TRUE : CameraParameters::FALSE);
+    const android::String8 settings = app.flatten();
+    std::string scene;
+    const ShotMode want = wanted_mode(app, 0, &scene);
+    Quiet quiet;
+    if (!quiet.ok())
+        return false;
+    drop_late_focus();
+    VENDOR_CALL(device, stop_preview);
+    gSteadyOn = gFocusing = false;
+    gAppScene = scene;
+    send_parameters(device, camera_fixup_setparams(device, settings.c_str(), want), true);
+    camera_start_preview(device);
+    ALOGI("the preview is set up for %s now", video ? "a video" : "photos");
+    return true;
+}
+
+/*
+ * Brief: whether the app wants photos or a preview of another size while the driver is set up for photos made of several pictures.
+ *        The driver only takes over the size of those when the preview starts. It would go on delivering the old one, which nobody
+ *        can use. And the preview goes on after such a photo, although apps think that it has stopped and give it another size.
+ * Params: wish - the app's new parameters for the back camera.
+ * Returns: true if so.
+ */
+static bool other_size(const CameraParameters &wish)
+{
+    if ((!gBurst && gShotMode[0] == SHOT_NORMAL) || !fixed_set_params || !fixed_set_params[0])
+        return false;
+    CameraParameters present;
+    present.unflatten(android::String8(fixed_set_params[0]));
+    for (const char *key : { CameraParameters::KEY_PICTURE_SIZE, CameraParameters::KEY_PREVIEW_SIZE }) {
+        const char *before = present.get(key), *now = wish.get(key);
+        if (before && now && strcmp(before, now))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Brief: whether a list of places for focus or exposure makes sense: "(left,top,right,bottom,weight),..." from -1000 to 1000 with
+ *        weights from 1 to 1000, or five zeros. Android's interface wants an error for others, the HAL just ignores them.
+ * Params: places - the list, may be NULL; most - how many places the camera can have.
+ * Returns: true if so.
+ */
+static bool places_valid(const char *places, int most)
+{
+    int left, top, right, bottom, weight, length, count = 0;
+    for (const char *at = places; at && *at == '('; at += length) {
+        length = 0;
+        if (++count > most)
+            return false;
+        if (sscanf(at, "(%d,%d,%d,%d,%d)%n", &left, &top, &right, &bottom, &weight, &length) != 5 || !length)
+            return false;
+        if (left || top || right || bottom || weight) {
+            if (left < -1000 || top < -1000 || right > 1000 || bottom > 1000 || left >= right || top >= bottom || weight < 1 || weight > 1000)
+                return false;
+        } else if (at != places || at[length])
+            return false;   /* "none" stands alone */
+        if (at[length] == ',')
+            length++;
+    }
+    return true;
+}
+
 int camera_set_parameters(struct camera_device * device, const char *params)
 {
     ALOGI("%s", __FUNCTION__);
@@ -2602,11 +2826,25 @@ int camera_set_parameters(struct camera_device * device, const char *params)
 
     CameraParameters wish;
     wish.unflatten(android::String8(params));
+    if (!places_valid(wish.get(CameraParameters::KEY_FOCUS_AREAS), std::max(1, wish.getInt(CameraParameters::KEY_MAX_NUM_FOCUS_AREAS))) ||
+            !places_valid(wish.get(CameraParameters::KEY_METERING_AREAS), std::max(1, wish.getInt(CameraParameters::KEY_MAX_NUM_METERING_AREAS))))
+        return -EINVAL;
+    android::String8 withHint;
+    if (CAMERA_ID(device) == 0 && gVideoUnsaid) {
+        wish.set(CameraParameters::KEY_RECORDING_HINT, CameraParameters::TRUE);
+        withHint = wish.flatten();
+        params = withHint.c_str();
+    }
     std::string scene;
     ShotMode want = wanted_mode(wish, CAMERA_ID(device), &scene);
     if (CAMERA_ID(device) == 0) {
         gAppScene = scene;
-        if (want != gShotMode[0] && VENDOR_CALL(device, preview_enabled) && !VENDOR_CALL(device, recording_enabled)) {
+        if (other_size(wish))
+            gStaleSize = true;
+        const char *hint = wish.get(CameraParameters::KEY_RECORDING_HINT);
+        const bool film = gBurst && hint && !strcmp(hint, CameraParameters::TRUE);
+        if ((want != gShotMode[0] || gStaleSize || film) && VENDOR_CALL(device, preview_enabled) &&
+                !VENDOR_CALL(device, recording_enabled)) {
             /*
              * The HAL would start the preview again by itself, but too fast: the photo then has the wrong
              * format or never comes. If it can't be stopped now, the kind of photo stays for the moment.
@@ -2858,13 +3096,13 @@ static int camera_device_open(const hw_module_t* module, const char* name,
             gAppPreview.clear();
             gAppVideo.clear();
             gSteady = gSteadyOn = gSmart = gBurst = gAppMetadata = false;
-            gFocusing = false;
+            gFocusing = gVideoUnsaid = gStaleSize = gExposureLock.held = gExposureLock.waits = false;
             gAppScene.clear();
             gAppParams.clear();
             gDetecting = false;
             gLowLight = 0;
             /* If this service had to start again, orders of an app with the camera2 interface may be left. */
-            for (const char *order : { camera3::kManualExposure, camera3::kLongestExposure, camera3::kManualFocus, camera3::kReport }) {
+            for (const char *order : { camera3::kManualExposure, camera3::kLongestExposure, camera3::kManualFocus }) {
                 char value[PROPERTY_VALUE_MAX];
                 if (property_get(order, value, "") > 0)
                     property_set(order, "");

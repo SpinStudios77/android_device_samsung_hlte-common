@@ -85,30 +85,6 @@ extern "C" int TsAeResource_GetValue(int kind, int b, int c, int d);
 
 namespace {
 
-/* "1" while an app with the camera2 interface wants to know the present values (set by Camera3Device.cpp). */
-const char REPORT_PROP[] = "camera.helper.report";
-
-/*
- * Brief: whether the present values have to be reported.
- * Params: none.
- * Returns: true if so.
- */
-bool reports() {
-    static const prop_info *info = nullptr;
-    static uint32_t serial = ~0u;
-    static bool wanted = false;
-    if (!info && !(info = __system_property_find(REPORT_PROP)))
-        return false;
-    const uint32_t now = __system_property_serial(info);
-    if (now != serial) {
-        serial = now;
-        __system_property_read_callback(info, [](void *, const char *, const char *text, uint32_t) {
-            wanted = *text == '1';
-        }, nullptr);
-    }
-    return wanted;
-}
-
 typedef int (*Function)(int, int, int, int);
 
 const char *const NAMES[COUNT] = {
@@ -385,8 +361,6 @@ void replaceExposure(int value) {
  * Returns: nothing.
  */
 void tellExposure() {
-    if (!reports())
-        return;
     const int value = TsAeResource_GetValue(0, 0, 0, 0);
     if (!value)
         return;
