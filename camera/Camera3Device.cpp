@@ -248,6 +248,7 @@ class Device {
     int mCompensation = 0;      /* the one that the present exposure has */
     Manual mManual;             /* what the helpers were told last */
     std::string mExposureSeen;  /* the exposure set by the app that pictures have for sure */
+    std::vector<const camera3_stream_t *> mPlaces;  /* the streams of the last request */
     int mHeldFocus = -1;        /* where the helper holds the focus that the app has locked, -1 if the driver does */
     bool mHeldForSeries = false;    /* the app hasn't locked it, it only stays for a series of photos */
     std::string mLongestSet;    /* the longest exposure time that the helper was told */
@@ -460,7 +461,8 @@ int Device::configure(camera3_stream_configuration_t *list) {
             s->usage = GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
             s->max_buffers = 2;
         } else if (s->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED || s->format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
-            const bool large = among(mInfo->film);
+            const bool four = s->format == HAL_PIXEL_FORMAT_YCbCr_420_888 && among(mInfo->merge);
+            const bool large = four || among(mInfo->film);
             if (!large && !among(mInfo->video)) return -EINVAL;
             if (large || (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)) {
                 video = true;
@@ -468,7 +470,7 @@ int Device::configure(camera3_stream_configuration_t *list) {
                 if (width * height > film.width * film.height) film = {width, height};
             }
             if (large)
-                live = {1920, 1080};
+                live = four ? Size{1440, 1080} : Size{1920, 1080};
             else if (width * height > live.width * live.height)
                 live = {width, height};
             s->usage = GRALLOC_USAGE_HW_CAMERA_WRITE | GRALLOC_USAGE_SW_WRITE_OFTEN;
@@ -496,6 +498,7 @@ int Device::configure(camera3_stream_configuration_t *list) {
     mLocked = false;
     mHeldFocus = -1;
     mHeldForSeries = false;
+    mPlaces.clear();
     ALOGI("live picture %dx%d, photos %dx%d, video %dx%d", live.width, live.height, photo.width, photo.height, film.width, film.height);
     return 0;
 }
@@ -1056,13 +1059,20 @@ void Device::waitForFocus(const Request &r) {
 
 /*
  * Brief: waits until the pictures have the exposure that the app has chosen. It takes the sensor some pictures to change.
- * Only for a single picture: if the next request wants the same, the live picture goes on, and each says what it really has.
+ * Only for a single picture: if the next request wants the same, the live picture goes on, and each says what it really has. But if
+ * the pictures go to other places than those before, the app wants to do something with them: Camera Go makes night photos of ten, and those have
+ * to be alike.
  * Params: r - the request.
  * Returns: nothing.
  */
 void Device::waitForExposure(const Request &r) {
+    std::vector<const camera3_stream_t *> places;
+    for (const camera3_stream_buffer_t &b : r.buffers) places.push_back(b.stream);
+    std::sort(places.begin(), places.end());
+    const bool elsewhere = places != mPlaces;
+    mPlaces = places;
     if (mExposureSet.empty() || mExposureSet == mExposureSeen) return;
-    if (!r.photo) {
+    if (!r.photo && !elsewhere) {
         std::lock_guard<std::mutex> hold(mLock);
         if (!mRequests.empty()) {
             const Manual a = manual(*mInfo, *r.settings), b = manual(*mInfo, *mRequests.front().settings);
@@ -1072,16 +1082,23 @@ void Device::waitForExposure(const Request &r) {
     const auto skip = [&] { return !mFlushing && mWindow.next(kPictureWait, [](const Picture &, int64_t) {}); };
     int waited = 0;
     /* The live picture says itself what it has, but a photo has to be right. The helper reports a new exposure at once, so that proves nothing. */
-    const int late = r.photo ? kExposureFresh : kExposureLate;
+    const int late = r.photo || elsewhere ? kExposureFresh : kExposureLate;
     while (waited < kExposureWait && (waited < late || mFresh < kExposureFresh || mExposureSet != mExposureNow.get()) && skip()) {
         waited++;
         watchExposure();
     }
+    if (elsewhere && waited) ALOGI("waited %d pictures for the exposure", waited);
     if (!mFlushing) mExposureSeen = mExposureSet;
 }
 
-/* Brief: has to be called for each picture that comes: sees whether the exposure still changes. Params: none. Returns: nothing. */
+/*
+ * Brief: has to be called for each picture that comes: sees whether the exposure still changes. It also gives back the pictures of the
+ *        video stream that nobody took: the driver only has a few, and without them the live picture stands still, too.
+ * Params: none.
+ * Returns: nothing.
+ */
 void Device::watchExposure() {
+    if (mRecording) mVideoPictures.rest();
     mPictures++;
     mFresh++;
     mSince++;

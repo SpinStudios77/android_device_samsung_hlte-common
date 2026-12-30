@@ -241,6 +241,16 @@ void replaceDead(Frame *img, const std::vector<std::pair<int, int>> &at);
 void naturalSkin(Frame *img);
 
 /*
+ * Brief: exchange the camera's brightness curve for an even one, for photos of a series that an app merges. The camera's own is very
+ *        steep in dark areas and flat in bright ones, for red, green and blue one by one: the same wall is orange in one picture of the series
+ *        and red in the next darker one, and the merged photo gets red and grey patches. With an even curve, a colour stays
+ *        the same whatever the exposure is.
+ * Params: img - the image, changed in place.
+ * Returns: nothing.
+ */
+void evenLight(Frame *img);
+
+/*
  * Brief: estimate the luma noise level of an image (robust to texture).
  * Params: img - the image.
  * Returns: the noise standard deviation in luma levels (0 if unknown).

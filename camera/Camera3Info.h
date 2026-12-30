@@ -32,6 +32,7 @@ struct Info {
     bool flash;
     bool manual;            /* exposure and focus can be set by the app, see ExposureHelper.cpp and FocusHelper.cpp */
     std::vector<Size> video;    /* live picture, videos and pictures for analysis */
+    std::vector<Size> merge;    /* the same, only for apps that read the pictures: to make photos of several */
     std::vector<Size> film;     /* the same, but larger than the driver's live picture can be: from its video stream */
     std::vector<Size> photo;
     std::vector<int> zoom;      /* steps in 1/100 */

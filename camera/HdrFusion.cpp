@@ -132,14 +132,16 @@ const double NR_LEAST = 0.2, NR_FULL = 0.92, NR_CLEAN = 0.8, NR_NOISY = 2.4;
  * The same by the sensitivity. The camera chip smooths its pictures before we get them, but not evenly: from about ISO 800 on
  * there are calm places next to patches full of dots, and nothing in the picture tells those from fine texture.
  */
-const double ISO_CLEAN = 160, ISO_NOISY = 800;
+const double ISO_CLEAN = 160, ISO_NOISY = 2400;
 /*
- * Up to ISO NR_NONE pictures have no noise worth a filter; from there on it fades in until ISO NR_ALL. A measurement can't tell
- * grass from noise: it isn't believed if it finds more than NOISE_BASE plus NOISE_ISO times the sensitivity.
+ * Up to ISO NR_NONE pictures have no noise worth a filter; from there on it fades in until ISO NR_ALL, but only NR_TOP of it
+ * ever counts: skin and hair that are filtered completely look like a watercolour, some grain doesn't disturb. NR_UNKNOWN of
+ * that if the sensitivity isn't known. A measurement can't tell grass from noise: it isn't believed if it finds more than
+ * NOISE_BASE plus NOISE_ISO times the sensitivity.
  */
 /* Bright parts, above BRIGHT_FROM and all of them above BRIGHT_ALL, come from pictures with less light: as if it was BRIGHT_ISO times the sensitivity. */
-const int BRIGHT_FROM = 140, BRIGHT_ALL = 190, BRIGHT_ISO = 4;
-const double NR_NONE = 80, NR_ALL = 640, NOISE_BASE = 0.5, NOISE_ISO = 1 / 1600.0;
+const int BRIGHT_FROM = 140, BRIGHT_ALL = 190, BRIGHT_ISO = 2;
+const double NR_NONE = 100, NR_ALL = 3200, NR_TOP = 0.55, NR_UNKNOWN = 0.6, NOISE_BASE = 0.5, NOISE_ISO = 1 / 1600.0;
 /* The grain is left alone up to GRAIN_NONE levels of noise, and softened as described from GRAIN_FULL on. */
 const double GRAIN_NONE = 0.7, GRAIN_FULL = 2.2;
 /* The darkest areas are smoothed as if their noise was that share stronger. */
@@ -174,7 +176,13 @@ const int PATCH_BLOCK = 4;  /* enlargeRow4() counts on 4 */
 const int PATCH_RADIUS = 6;
 const int PATCH_PASSES = 2;
 const double PATCH_LUMA = 14.0;
-const double PATCH_COLOUR = 4.5;
+const double PATCH_COLOUR = 3.0;
+/*
+ * In dark areas the brightness and the colours of things are only a few levels apart. Below DARK_FROM differences count more,
+ * DARK_FROM / (DARK_SOFT + brightness) times, see darkSlope(): else the grey of a towel runs into the shadow next to it, and an HDR photo
+ * makes that bright. GUIDE_SCALE lets the brightness fit into 8 bits after that.
+ */
+const double DARK_SOFT = 16, DARK_FROM = 72, GUIDE_SCALE = 0.8;
 /* In pictures without noise only that share of it, and of the range smoothChroma() is told: small differences are real there. */
 const double COLOUR_CLEAN = 0.4;
 /*
@@ -182,7 +190,7 @@ const double COLOUR_CLEAN = 0.4;
  * real ones. So they are at least that many times the noise of the blocks, but at most PATCH_WIDEST as large.
  */
 const double PATCH_NOISE = 3.0;
-const double PATCH_WIDEST = 4.0;
+const double PATCH_WIDEST = 2.5;
 /* Colours are smoothed among samples whose luma differs by up to this many times the luma's noise. */
 const double CHROMA_NOISE = 3.0;
 /* Luma noise reduction gets stronger by NR_MORE for each level of noise above NR_FROM, at most by NR_MOST. */
@@ -886,10 +894,29 @@ double noisiness(int iso, double noise) {
 /*
  * Brief: how much of the noise reduction a picture gets by its sensitivity.
  * Params: iso - the sensitivity, 0 if not known.
- * Returns: 0 = none, 1 = all.
+ * Returns: 0 = none, at most NR_TOP.
  */
 double noiseShare(int iso) {
-    return iso > 0 ? smooth(0, 1, log(iso / NR_NONE) / log(NR_ALL / NR_NONE)) : 1;
+    return NR_TOP * (iso > 0 ? smooth(0, 1, log(iso / NR_NONE) / log(NR_ALL / NR_NONE)) : NR_UNKNOWN);
+}
+
+/*
+ * Brief: how much more a difference counts in a dark place, see DARK_FROM.
+ * Params: y - brightness of the place, 0 to 255.
+ * Returns: 1 in bright and medium places, up to DARK_FROM / DARK_SOFT in black ones.
+ */
+inline float darkSlope(float y) {
+    return std::max(1.0f, (float)DARK_FROM / ((float)DARK_SOFT + y));
+}
+
+/*
+ * Brief: brightness on a scale where differences count as darkSlope() says.
+ * Params: y - brightness, 0 to 255.
+ * Returns: 0 to about 308, the slope is darkSlope().
+ */
+inline float darkCurve(float y) {
+    const float from = (float)(DARK_FROM - DARK_SOFT);
+    return (float)DARK_FROM * logf(((float)DARK_SOFT + std::min(y, from)) / (float)DARK_SOFT) + std::max(0.0f, y - from);
 }
 
 /*
@@ -897,7 +924,7 @@ double noiseShare(int iso) {
  *        blocks of similar brightness and colour, and what that changes is added to the
  *        samples, smoothly enlarged. Real differences in colour are stronger, so they stay.
  * Params: img - the image, changed in place; much - how noisy it is, 0 to 1, see noisiness(); night - at night: over
- *         twice the distance, and differences twice as large.
+ *         twice the distance, and differences 1.5 times as large.
  * Returns: nothing.
  */
 void smoothPatches(Frame *img, double much, bool night) {
@@ -918,9 +945,10 @@ void smoothPatches(Frame *img, double much, bool night) {
     for (int c = 0; c < 3; c++) {
         now[c].resize((size_t)bw * bh);
         tmp[c].resize((size_t)bw * bh);
-        const float one = c ? 1.0f / 16 : 1.0f / 64;
-        for (size_t i = 0; i < now[c].size(); i++)
-            now[c][i] = sum[c][i] * one;
+        for (size_t i = 0; i < now[c].size(); i++) {
+            const float y = sum[0][i] / 64.0f;
+            now[c][i] = c ? (sum[c][i] / 16.0f - 128) * darkSlope(y) : darkCurve(y);
+        }
     }
     const int taps = 2 * PATCH_RADIUS + 1;
     float near[taps];
@@ -931,7 +959,7 @@ void smoothPatches(Frame *img, double much, bool night) {
     };
     const double least = COLOUR_CLEAN + (1 - COLOUR_CLEAN) * much, calm = CALM + (CALM_NOISY - CALM) * much;
     const double wl = wide(PATCH_LUMA, noiseOf(sum[0].data(), bw, bh, 64 * 255, calm) / 64);
-    const double wc = wide(least * (night ? 2 * PATCH_COLOUR : PATCH_COLOUR), std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255, calm), noiseOf(sum[2].data(), bw, bh, 16 * 255, calm)) / 16);
+    const double wc = wide(least * (night ? 1.5 * PATCH_COLOUR : PATCH_COLOUR), std::max(noiseOf(sum[1].data(), bw, bh, 16 * 255, calm), noiseOf(sum[2].data(), bw, bh, 16 * 255, calm)) / 16);
     /* Weight by difference: Tukey's biweight, which is 0 at sqrt(5) times the value where a Gaussian's slope is steepest. */
     const float luma = (float)(1 / (5 * wl * wl)), colour = (float)(1 / (5 * wc * wc));
     for (int pass = 0; pass < 2 * (night ? 2 * PATCH_PASSES : PATCH_PASSES); pass++) {
@@ -959,8 +987,9 @@ void smoothPatches(Frame *img, double much, bool night) {
     /* The change of each block in 1/64 levels, then enlarged between the blocks' centres. */
     Buffer<int16_t> du((size_t)bw * bh), dv((size_t)bw * bh);
     for (size_t i = 0; i < du.size(); i++) {
-        du[i] = (int16_t)lroundf(64 * now[1][i] - 4 * sum[1][i]);
-        dv[i] = (int16_t)lroundf(64 * now[2][i] - 4 * sum[2][i]);
+        const float back = 64 / darkSlope(sum[0][i] / 64.0f);
+        du[i] = (int16_t)lroundf(back * now[1][i] + 64 * 128 - 4 * sum[1][i]);
+        dv[i] = (int16_t)lroundf(back * now[2][i] + 64 * 128 - 4 * sum[2][i]);
     }
     parallelFor(ch, [&](int y0, int y1) {
         Buffer<int16_t> line((size_t)bw + 2);
@@ -1001,7 +1030,10 @@ void smoothChroma(Frame *img, int radius, double sigma, int iso) {
     }
     radius = clampi(radius, 1, MAX_RADIUS);
     const int taps = 2 * radius + 1;
-    const Range8 range(sigma);
+    const Range8 range(GUIDE_SCALE * sigma);
+    uint8_t curve[256];
+    for (int i = 0; i < 256; i++)
+        curve[i] = (uint8_t)clampi((int)lround(GUIDE_SCALE * darkCurve((float)i)), 0, 255);
     Buffer<uint8_t> guide((size_t)cw * ch), tu((size_t)cw * ch), tv((size_t)cw * ch);
     parallelFor(ch, [&](int y0, int y1) {
         Buffer<uint8_t> pad(3 * (size_t)(cw + 2 * radius));
@@ -1016,6 +1048,8 @@ void smoothChroma(Frame *img, int radius, double sigma, int iso) {
             const size_t j = (size_t)y * cw;
             const uint8_t *r0 = &img->y[(size_t)(2 * y) * w];
             halveRows(r0, r0 + w, &guide[j], cw);
+            for (size_t x = j; x < j + cw; x++)
+                guide[x] = curve[guide[x]];
             padRow(&guide[j], cw, radius, pg);
             padRow(&img->u[j], cw, radius, pu);
             padRow(&img->v[j], cw, radius, pv);
@@ -1700,12 +1734,10 @@ void denoiseLuma(Frame *img, double strength, int iso) {
      * a watercolour of it. Nobody sees noise between leaves, but everybody sees when they are gone: where
      * textureMap() finds texture, the picture stays nearly as it was.
      */
-    const double all = noiseShare(iso), bright = iso > 0 ? noiseShare(BRIGHT_ISO * iso) : 1;
+    const double all = noiseShare(iso), bright = noiseShare(BRIGHT_ISO * iso);
     if (strength <= 0 || bright < 0.02 || img->width < 64 || img->height < 64)
         return;
-    Buffer<uint8_t> untouched;
-    if (all < 0.98)
-        untouched = img->y;
+    Buffer<uint8_t> untouched;  /* but without the dots */
     /* Rows past the last multiple of 4 (e.g. 2322-line pictures) are left as they are. */
     const int w = img->width, h = img->height & ~3;
     const int lw1 = w / 2, h1 = h / 2, lw2 = lw1 / 2, h2 = h1 / 2;
@@ -1760,6 +1792,7 @@ void denoiseLuma(Frame *img, double strength, int iso) {
         if (rounds > 1)
             negative();     /* an even number of times */
         }
+        untouched = img->y;
     }
     Buffer<uint16_t> l1, l2, l3, f1, f2, f3, m1, m2;
     downsum(img->y.data(), w, h, &l1);      /* level 1: half resolution, values x4 */
@@ -2199,6 +2232,51 @@ double fitExposure(const Frame &f, int fdx, int fdy, const Frame &ref, double ex
 }
 
 }  // namespace
+
+void evenLight(Frame *img) {
+    /*
+     * Light to a value: the curve of television (BT.709). It is as dark as the camera's in the deepest shadows, where there is only noise.
+     * EVEN_MORE keeps the middle tones about as bright as the camera's curve does; without its steepness colours are paler, EVEN_COLOUR / 256 of them make
+     * up for that. Below EVEN_DARK the curve is nearly a line, which makes colours stronger than elsewhere, and the camera's blacks are a
+     * little blue: there they fade, down to nothing at EVEN_BLACK.
+     */
+    const double EVEN_MORE = 0.3;
+    const int EVEN_COLOUR = 307;
+    const double EVEN_BLACK = 2, EVEN_DARK = 56;
+    int colour[256];
+    for (int i = 0; i < 256; i++)
+        colour[i] = (int)lround(EVEN_COLOUR * smooth(EVEN_BLACK, EVEN_DARK, i));
+    uint8_t even[256];
+    for (int i = 0; i < 256; i++) {
+        const double light = toLight(i), x = light * (1 + EVEN_MORE) / (1 + EVEN_MORE * light);
+        even[i] = (uint8_t)clampi((int)lround(255 * (x < 0.018 ? 4.5 * x : 1.099 * pow(x, 0.45) - 0.099)), 0, 255);
+    }
+    const int w = img->width, cw = w / 2, ch = img->height / 2;
+    parallelFor(ch, [&](int c0, int c1) {
+        for (int cy = c0; cy < c1; cy++) {
+            uint8_t *row[2] = { &img->y[(size_t)(2 * cy) * w], &img->y[(size_t)(2 * cy + 1) * w] };
+            uint8_t *pu = &img->u[(size_t)cy * cw], *pv = &img->v[(size_t)cy * cw];
+            for (int x = 0; x < cw; x++) {
+                /* JPEG colours in 1/65536: red, green and blue are the brightness plus these */
+                const int u = pu[x] - 128, v = pv[x] - 128;
+                const int dr = (91881 * v + 32768) >> 16, dg = (-22554 * u - 46802 * v + 32768) >> 16, db = (116130 * u + 32768) >> 16;
+                int red = 0, green = 0, blue = 0;
+                for (uint8_t *line : row)
+                    for (int i = 2 * x; i < 2 * x + 2; i++) {
+                        const int y = line[i], r = even[clampi(y + dr, 0, 255)], g = even[clampi(y + dg, 0, 255)], b = even[clampi(y + db, 0, 255)];
+                        line[i] = (uint8_t)((19595 * r + 38470 * g + 7471 * b + 32768) >> 16);
+                        red += r;
+                        green += g;
+                        blue += b;
+                    }
+                const int nu = (-11059 * red - 21709 * green + 32768 * blue + (1 << 12)) >> 13, nv = (32768 * red - 27439 * green - 5329 * blue + (1 << 12)) >> 13;
+                const int much = colour[clampi((19595 * red + 38470 * green + 7471 * blue) >> 18, 0, 255)];
+                pu[x] = (uint8_t)clampi(128 + ((nu * much + (1 << 12)) >> 13), 0, 255);
+                pv[x] = (uint8_t)clampi(128 + ((nv * much + (1 << 12)) >> 13), 0, 255);
+            }
+        }
+    });
+}
 
 double balance(Frame *img, double exposure) {
     const int w = img->width, h = img->height, cw = w / 2;

@@ -258,6 +258,7 @@ static void describe(Info *c) {
     add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, c->film, kFrame, 0);
     add(HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, c->video, kFrame, 0);
     add(HAL_PIXEL_FORMAT_YCbCr_420_888, c->film, kFrame, 0);
+    add(HAL_PIXEL_FORMAT_YCbCr_420_888, c->merge, kFrame, 0);
     add(HAL_PIXEL_FORMAT_YCbCr_420_888, c->video, kFrame, 0);
     add(HAL_PIXEL_FORMAT_BLOB, c->photo, kFrame, kPhotoPause);
     put(m, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, streams);
@@ -322,6 +323,8 @@ static const std::vector<Info> &cameras() {
         back.video = {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {800, 480}, {720, 480}, {640, 480},
                       {352, 288}, {320, 240}, {176, 144}};
         back.film = {{3840, 2160}};
+        /* Not all of the sensor's 13 MP: that much only comes out of the driver as single photos. */
+        back.merge = {{2880, 2160}};
         /* Not 2560x1920 and 1280x960: the driver has them, but gives 4128x2322 instead while it's set up for a video. */
     back.photo = {{4128, 3096}, {4128, 2322}, {3264, 2448}, {3264, 1836}, {2048, 1536}, {2048, 1152},
                       {1920, 1080}, {1280, 720}, {640, 480}};
