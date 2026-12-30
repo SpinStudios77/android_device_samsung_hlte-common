@@ -772,7 +772,7 @@ void Device::stopPreview() {
 void Device::startRecording() {
     int width = 0, height = 0;
     mParams.getVideoSize(&width, &height);
-    if (!mInfo->manual || width != mFilm.width || height != mFilm.height) return;
+    if (width != mFilm.width || height != mFilm.height) return;
     mVideoPictures.start(width, height, [this](const void *frame) { mOld->ops->release_recording_frame(mOld, frame); });
     if (mOld->ops->store_meta_data_in_buffers(mOld, 1) == 0) {
         mOld->ops->enable_msg_type(mOld, CAMERA_MSG_VIDEO_FRAME);

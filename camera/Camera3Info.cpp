@@ -277,6 +277,8 @@ static void describe(Info *c) {
     put(m, ANDROID_REQUEST_PARTIAL_RESULT_COUNT, Ints{1});
     put(m, ANDROID_SYNC_MAX_LATENCY, Ints{ANDROID_SYNC_MAX_LATENCY_UNKNOWN});
     Ints keys(std::begin(kRequestKeys), std::end(kRequestKeys));
+    if (!c->manual)
+        keys.erase(std::remove_if(keys.begin(), keys.end(), [](int k) { return k == (int)ANDROID_SENSOR_EXPOSURE_TIME || k == (int)ANDROID_SENSOR_SENSITIVITY; }), keys.end());
     put(m, ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, keys);
     keys.insert(keys.end(), std::begin(kMoreResultKeys), std::end(kMoreResultKeys));
     put(m, ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, keys);
@@ -316,8 +318,9 @@ static const std::vector<Info> &cameras() {
         back.video = {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {800, 480}, {720, 480}, {640, 480},
                       {352, 288}, {320, 240}, {176, 144}};
         back.film = {{3840, 2160}};
-    back.photo = {{4128, 3096}, {4128, 2322}, {3264, 2448}, {3264, 1836}, {2560, 1920}, {2048, 1536}, {2048, 1152},
-                      {1920, 1080}, {1280, 960}, {1280, 720}, {640, 480}};
+        /* Not 2560x1920 and 1280x960: the driver has them, but gives 4128x2322 instead while it's set up for a video. */
+    back.photo = {{4128, 3096}, {4128, 2322}, {3264, 2448}, {3264, 1836}, {2048, 1536}, {2048, 1152},
+                      {1920, 1080}, {1280, 720}, {640, 480}};
         back.zoom = zoom;
         back.shortest = 100000;
         back.longest = 125000000;
@@ -335,7 +338,8 @@ static const std::vector<Info> &cameras() {
         front.closest = 0;
         front.video = {{1920, 1080}, {1440, 1080}, {1280, 720}, {960, 720}, {800, 480}, {720, 480}, {640, 480},
                        {352, 288}, {320, 240}, {176, 144}};
-        front.photo = {{1920, 1080}, {1440, 1080}, {1280, 960}, {1280, 720}, {960, 720}, {640, 480}};
+        /* Not 1280x960 and 960x720, the driver would give 1920x1080. */
+        front.photo = {{1920, 1080}, {1440, 1080}, {1280, 720}, {640, 480}};
         front.zoom = zoom;
         front.shortest = 100000;
         front.longest = 125000000;
@@ -348,8 +352,7 @@ static const std::vector<Info> &cameras() {
     return *all;
 }
 
-/* The front camera isn't tested yet: apps get it through Android's own translation. */
-static constexpr int kCameras = 1;
+static constexpr int kCameras = 2;
 
 const Info *info(int id) {
     return id >= 0 && id < kCameras ? &cameras()[id] : nullptr;
@@ -395,9 +398,9 @@ CameraMetadata defaults(const Info &c, int kind) {
     put(&m, ANDROID_LENS_FOCUS_DISTANCE, Floats{0});
     put(&m, ANDROID_LENS_OPTICAL_STABILIZATION_MODE, Bytes{ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF});
     put(&m, ANDROID_SCALER_CROP_REGION, Ints{0, 0, c.sensor.width, c.sensor.height});
-    put(&m, ANDROID_SENSOR_EXPOSURE_TIME, Longs{kFrame / 2});
+    if (c.manual) put(&m, ANDROID_SENSOR_EXPOSURE_TIME, Longs{kFrame / 2});
     put(&m, ANDROID_SENSOR_FRAME_DURATION, Longs{kFrame});
-    put(&m, ANDROID_SENSOR_SENSITIVITY, Ints{200});
+    if (c.manual) put(&m, ANDROID_SENSOR_SENSITIVITY, Ints{200});
     put(&m, ANDROID_SENSOR_TEST_PATTERN_MODE, Ints{ANDROID_SENSOR_TEST_PATTERN_MODE_OFF});
     const bool still = kind == CAMERA3_TEMPLATE_STILL_CAPTURE;
     put(&m, ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
@@ -623,8 +626,15 @@ CameraMetadata result(const Info &c, const CameraMetadata &request, const States
     put(&m, ANDROID_SENSOR_TIMESTAMP, Longs{time});
     put(&m, ANDROID_SENSOR_FRAME_DURATION, Longs{std::max(frame, s.time)});
     put(&m, ANDROID_SENSOR_ROLLING_SHUTTER_SKEW, Longs{kFrame});
-    if (s.time) put(&m, ANDROID_SENSOR_EXPOSURE_TIME, Longs{s.time});
-    if (s.iso) put(&m, ANDROID_SENSOR_SENSITIVITY, Ints{s.iso});
+    /* The request's own values would look like measured ones. */
+    if (s.time)
+        put(&m, ANDROID_SENSOR_EXPOSURE_TIME, Longs{s.time});
+    else
+        m.erase(ANDROID_SENSOR_EXPOSURE_TIME);
+    if (s.iso)
+        put(&m, ANDROID_SENSOR_SENSITIVITY, Ints{s.iso});
+    else
+        m.erase(ANDROID_SENSOR_SENSITIVITY);
     put(&m, ANDROID_STATISTICS_SCENE_FLICKER, Bytes{ANDROID_STATISTICS_SCENE_FLICKER_NONE});
     return m;
 }
