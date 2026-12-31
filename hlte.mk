@@ -81,7 +81,7 @@ PRODUCT_PACKAGES += \
     sensors.samsung_pickup \
     sensors.samsung_tap
 
-# Charging control and fast charging in Settings > Battery
+# Charging control in Settings > Battery
 PRODUCT_PACKAGES += \
     vendor.lineage.health-service.default
 

@@ -488,6 +488,9 @@ on boot
     mkdir /data/misc/radio/hatp 0775 radio system
 
 # Permissions for Charging
+    # Always the higher currents. There was a choice in Settings, but with real chargers both were the same: the voltage
+    # at the phone's socket is the limit. Above 42 degrees the kernel goes back to the lower ones by itself.
+    write /sys/kernel/fast_charge/force_fast_charge 1
     restorecon_recursive /sys/kernel/fast_charge
     chown system system /sys/kernel/fast_charge/force_fast_charge
     chown system system /sys/class/power_supply/battery/charging_enabled
