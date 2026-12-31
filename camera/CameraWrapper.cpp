@@ -1219,6 +1219,14 @@ char * camera_fixup_setparams(struct camera_device * device, const char * settin
     if (params.get(KEY_METERING_HAL))
         params.set(KEY_METERING_HAL, place && id != 0 ? METERING_MIDDLE : METERING_ALL);
     place_chosen(params, CameraParameters::KEY_FOCUS_AREAS);
+    /*
+     * When apps let go of a tapped place, the focus follows the scene again, but Android first asks for that together with the old
+     * place. The camera program then follows only a tiny part in the middle of the picture until the camera is closed: the
+     * lens stayed near although everything had changed.
+     */
+    const char *focus = params.get(CameraParameters::KEY_FOCUS_MODE);
+    if (id == 0 && focus && !strncmp(focus, "continuous", 10) && params.get(CameraParameters::KEY_FOCUS_AREAS))
+        params.set(CameraParameters::KEY_FOCUS_AREAS, NO_AREAS);
 
     const char *flicker = params.get(CameraParameters::KEY_ANTIBANDING);
     if (flicker && !strcmp(flicker, CameraParameters::ANTIBANDING_AUTO))

@@ -72,19 +72,22 @@ public:
         mReference = 0;
         mNeedSweep = sweep;
         mOnce = once;
+        mSilent = false;
         wait();
     }
 
     /*
      * Brief: the app asks once more for the focus on the same place, as camera apps do when the shutter is pressed. The lens
-     *        is right already: it stays, or looks a little to both sides if that was a while ago or found nothing.
+     *        is right already: it stays, or looks a little to both sides if that was a while ago or found nothing. But it can also
+     *        be a second tap there, after the phone was turned to something else: nothing tells the two apart but the picture.
      * Params: none.
      * Returns: false if it looks different there now, so that start() is needed.
      */
     bool again() {
+        mSilent = false;
         if (mPhase != WATCH && mPhase != SETTLE)
             return true;    /* still searching */
-        if (mPhase == WATCH && (mSmooth < 0.6f * mReference || mSmooth > 1.7f * mReference))
+        if (mPhase == WATCH && (mTurned || mSmooth < 0.6f * mReference || mSmooth > 1.7f * mReference))
             return false;
         const bool quick = mFound && (mPhase == SETTLE || mInPhase * mInterval < FRESH);
         wait(true);
@@ -166,6 +169,8 @@ public:
     /* Returns the state for the camera program. */
     Status status() const {
         const bool there = mPhase == WATCH || mPhase == SETTLE;
+        if (mOnce && mSilent)
+            return FOUND_ONCE;      /* nobody has asked for this one */
         if (mOnce)
             return !there ? SEARCHING_ONCE : mFound ? FOUND_ONCE : FAILED_ONCE;
         return there ? FOCUSED : mPhase == WAIT ? CHANGED : SEARCHING;
@@ -231,11 +236,18 @@ private:
     static constexpr float FIRST_LOOK = 2.5f, LAST_LOOK = 16, WORTH_IT = 1.12f;
     /* The same for bigger changes, if the search ended within SAME_PLACE of where it began. */
     static constexpr float FIRST_CHANGE = 0.3f, LAST_CHANGE = 5;
+    /* And if it is something else altogether, see OTHER. */
+    static constexpr float LATEST_OTHER = 0.8f;
     static const int SAME_PLACE = 8;
     /* If the light changes by that factor during a search, the picture was moved, and the values don't belong together. */
     static constexpr float MOVED = 1.3f;
     /* A tapped place that is black gets that many seconds to become brighter; a focus is good for FRESH seconds. */
     static constexpr float BRIGHTEN = 0.6f, FRESH = 3;
+    /*
+     * How differently the sharpness has to be spread over the picture so that it is something else: at a tapped place, and
+     * without a tap, where it is then searched at once. There, OTHER_SHARP of the sharpness or less counts as well.
+     */
+    static constexpr float TURNED = 0.55f, OTHER = 0.65f, OTHER_SHARP = 0.45f;
     /*
      * After a tap the values cover only the place, PLACE_AREA of the picture, and jitter by 5 % and more. A peak is only believed
      * without a full search if it bends by ONCE_BEND, or if the search climbed there from a place with 1/ONCE_CLIMB of its
@@ -256,6 +268,7 @@ private:
      */
     static constexpr float ONLY_NEAR = 0.5f, NEAR_RISE = 0.15f;
     static const int ROUNDS = 3;            /* probe and climb at most that often */
+    static const int NEAR_PLACE = 100;      /* that far from infinity the lens is at something near */
     static const int SAMPLES = 64;
 
     /*
@@ -402,7 +415,10 @@ private:
         mBefore = before;
         mStep = mSlow ? SWEEP_STEP_SLOW : SWEEP_STEP;
         mFrom = mNeedSweep ? mLow : mLens;
-        mRest = false;
+        /* From a near place, what isn't there is farther away; else first to the near end. */
+        mDown = !mNeedSweep && mLens > mFar + NEAR_PLACE;
+        mRest = mDown;
+        mBoth = false;
         mNeedSweep = false;
         go((float)mFrom);
     }
@@ -633,15 +649,27 @@ private:
                 return;
             }
             /* Close to the far end already, there is nothing to find beyond that a look to both sides didn't see. */
-            if (!enough && (mOnce ? mFrom > mLow + mStep / 2 : mFrom > mFar + 2.5f * mStep && (best < 1.5f * least || p < mFrom + 0.5f * mStep))) {
-                mRest = true;       /* nothing there: the other side, back towards the far end */
+            if (!enough && !mBoth && (mOnce ? mFrom > mLow + mStep / 2 : mFrom > mFar + 2.5f * mStep && (best < 1.5f * least || p < mFrom + 0.5f * mStep))) {
+                mRest = mBoth = true;       /* nothing there: the other side, back towards the far end */
                 mInPhase = 0;
                 go((float)(mFrom - mStep));
                 return;
             }
-        } else if (at > mLow && !(clear && now < 0.7f * best && at < p - 1.5f * mStep)) {
-            go(mLens - mStep);
-            return;
+        } else {
+            const bool seen = clear && now < 0.7f * best && at < p - 1.5f * mStep;
+            if (at > mLow && !seen) {
+                go(mLens - mStep);
+                return;
+            }
+            /* A peak next to where it began can also be the slope of one on the other side. */
+            if (mDown && (!seen || p > mFrom - 1.6f * mStep) && mFrom < mHigh - 3) {
+                mBoth = true;
+                mDown = mRest = false;      /* nothing farther away: the other side, up to the near end */
+                mInPhase = 0;
+                mFrom = mFrom + mStep;
+                go((float)mFrom);
+                return;
+            }
         }
         p = closest(&best, &least);
         /* A real peak stands out from everything that isn't near it. */
@@ -825,8 +853,33 @@ private:
         for (int i = 0; i < CELLS; i++)
             mReferenceShape[i] = mShape[i];
         enter(WATCH);
+        mTurned = false;
         mMoved = 0;
+        mOther = 0;
         mResting = 0;
+    }
+
+    /*
+     * Brief: after a tap the lens stays where it is, until the app lets go of the place some seconds later. But if the phone has been turned
+     *        to something else meanwhile, the place shows that, and it is searched there as soon as the picture is calm.
+     * Params: f - sharpness; r - the same as a share of that when the lens settled, without the jitter.
+     * Returns: nothing.
+     */
+    void onTurned(float f, float r) {
+        const float d = distance(mShape, mReferenceShape);
+        const bool other = r < 0.6f - mNoise || r > 1.6f + mNoise || d > TURNED + 1.5f * mShapeNoise;
+        mCalm = other ? mCalm + 1 : 0;
+        if (mCalm >= 5)
+            mTurned = true;
+        if (!mTurned)
+            return;
+        const bool rest = fabsf(f / mLast - 1) < 0.05f + 1.5f * mNoise && distance(mShape, mLastShape) < 0.15f + 1.3f * mShapeNoise;
+        mResting = rest ? mResting + 1 : 0;
+        if (mResting < 4 || mRaw < NOTHING)
+            return;
+        mGood = false;      /* it was right for what was there before */
+        mSilent = true;
+        wait();
     }
 
     /* Brief: stay until the scene has changed for a few pictures. Params: f - sharpness. Returns: nothing. */
@@ -835,6 +888,8 @@ private:
         if (!mOnce)
             mWhole = mFound ? mSmooth : 1e30f;
         const float r = mSmooth / mReference;
+        if (mOnce)
+            onTurned(f, r);
         if (mOnce || mRaw < NOTHING)
             return;
         /* Nothing was found, but maybe the picture moved at the wrong moment. */
@@ -848,7 +903,10 @@ private:
         const bool changed = r < 0.72f - mNoise || r > 1.4f + mNoise || d > 0.45f + mShapeNoise;
         mCalm = changed ? mCalm + 1 : 0;
         /* at once if it's another place */
-        if ((mCalm >= 6 && mInPhase * mInterval > mCaution) || (mCalm >= 2 && d > 0.9f + mShapeNoise)) {
+        const bool other = d > OTHER + 1.5f * mShapeNoise || r < OTHER_SHARP - mNoise;
+        mOther = other ? mOther + 1 : 0;
+        if ((mCalm >= 6 && mInPhase * mInterval > mCaution) || (mCalm >= 2 && d > 0.9f + mShapeNoise) ||
+                (mOther >= 8 && mInPhase * mInterval > LATEST_OTHER)) {
             mLooked = false;
             mTries = 0;
             wait();
@@ -886,6 +944,7 @@ private:
     int mSweeps = 0, mRound = 0, mBefore = 0;
     int mCalm = 0;                          /* pictures in a row: calm, changed or worse, depending on the phase */
     int mMoved = 0, mResting = 0;           /* watching: pictures in a row that differ a bit from the first, or are calm */
+    int mOther = 0;                         /* the same: that show something else altogether */
     View mView;
     float mRaw = 0, mMiddle = 0;            /* sharpness with its brightness; of the middle only, without */
     float mTop = 0;                         /* the highest mRaw of a sweep */
@@ -907,10 +966,13 @@ private:
     bool mBare = false;                     /* the last full search saw something plain and found nothing there */
     bool mSmall = false;                    /* the search is for a small change */
     bool mQuick = false;                    /* it only has to look like one, see again() */
+    bool mTurned = false;                   /* watching after a tap: the place shows something else now */
+    bool mSilent = false;                   /* the search after that, which nobody has asked for */
     float mCaution = FIRST_CHANGE;          /* seconds until a bigger change may start one */
     int mFromLens = 0;                      /* where the lens was before it */
     int mFrom = 0;                          /* where a sweep began, and whether it is at its second part */
     bool mRest = false;
+    bool mDown = false, mBoth = false;      /* it began towards the far end; both sides have been looked at */
     float mLast = 1, mReference = 0;
     float mPast[HISTORY] = {};              /* sharpness of the last pictures */
     float mShape[CELLS] = {}, mLastShape[CELLS] = {}, mReferenceShape[CELLS] = {};

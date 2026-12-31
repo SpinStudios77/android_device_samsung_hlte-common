@@ -234,6 +234,16 @@ int AF_Lib_Algorithm(int a, int b, int c, int d) {
     timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     const double now = t.tv_sec + t.tv_nsec / 1e9;
+    /*
+     * After a tap, the camera program goes back to following the scene without telling: only the number in its table changes, to one
+     * that it uses for nothing else. Without this the lens stayed where the tap had left it, until the next one.
+     */
+    const int asked = *(const int *)s.table[MODE];
+    if (s.mode < FOLLOW_PHOTO && asked > FOLLOW_OTHER) {
+        s.mode = FOLLOW_PHOTO;
+        s.search.start(far, near, value(LENS), false, false);
+        ALOGI("following the scene again (%d)", asked);
+    }
     if (fixed() >= 0) {
         const int there = far + (near - far) * fixed() / WAY;
         if (value(LENS) != there)
