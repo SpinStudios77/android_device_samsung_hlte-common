@@ -78,7 +78,8 @@ PRODUCT_AAPT_PREF_CONFIG := xxhdpi
 # Doze
 PRODUCT_PACKAGES += \
     SamsungDoze \
-    sensors.samsung_pickup
+    sensors.samsung_pickup \
+    sensors.samsung_tap
 
 # Charging control and fast charging in Settings > Battery
 PRODUCT_PACKAGES += \

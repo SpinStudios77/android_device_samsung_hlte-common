@@ -116,6 +116,11 @@
     <!-- AOSP turns it on by default once available; keep it opt-in. -->
     <bool name="config_dozeAlwaysOnEnabled">false</bool>
 
+    <!-- "Tap to check phone": our sensor (msm8974-common/sensors/tap) sees a tap as long as double tap to wake
+         keeps the touchscreen on. Off by default. -->
+    <string name="config_dozeTapSensorType" translatable="false">com.samsung.sensor.tap</string>
+    <bool name="config_dozeTapGestureEnabled">false</bool>
+
     <!-- Let the SoC suspend whenever nothing holds it awake, not only when the display is fully
          OFF: in DOZE (always-on display, ambient pulses) the coupled mode kept autosuspend off
          (PowerManager.SuspendLockout), so the CPU never slept while the clock showed. The power
