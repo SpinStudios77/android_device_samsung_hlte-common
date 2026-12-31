@@ -16,4 +16,7 @@
          bar area). SystemUI also sweeps these ranges faster (BurnInHelper periods). -->
     <dimen name="burn_in_prevention_offset_x">40dp</dimen>
     <dimen name="burn_in_prevention_offset_y">64dp</dimen>
+
+    <!-- The front camera is above this place: 952 of 1080 px, chosen by eye on a phone. The face unlock icon goes there. -->
+    <integer name="keyguard_face_icon_camera_distance_px">128</integer>
 </resources>
