@@ -71,10 +71,27 @@ const int STRAY = 8;
  */
 const int TILE = 64, TILE_REACH = 4;
 const double TILE_BETTER = 0.93;
-/* Exposures (see fuse): how much the light of an area may differ from the reference's, as a share of it. */
-const double MOVED_LIGHT = 0.3;
+/*
+ * Exposures (see fuse): how much the light of an area may differ from the reference's, as a share of it. From MOVED_LIGHT on it counts
+ * less and less, from MOVED_ALL on not at all: with a sharp limit, parts of a face or a wall got visible borders. Close to white the
+ * camera's curve hides how bright something is: there, what is brighter in the dark picture may differ by MOVED_WHITE more.
+ */
+const double MOVED_LIGHT = 0.3, MOVED_ALL = 0.55, MOVED_WHITE = 0.35;
 /* The same where the reference is clipped: this share of its light has to be there, else something was in the way. */
 const double GAP_LIGHT = 0.6;
+/* From this brightness of the reference on, the filling may begin with its light (see fillGaps). */
+const int GAP_EDGE = 200;
+/*
+ * The dark picture is as bright as the reference, or nearly: the camera was late with its exposure. Three stops darker it has about 40 % of
+ * the brightness, 60 % if most of the picture is clipped.
+ */
+const double NOT_DARK = 0.93;
+/*
+ * Near something that moved (see fuse): within 1/BUSY_REACH of the picture's width, that share of the blocks has to be affected so that the
+ * dark picture doesn't count any more, and the light, 1 = white, from which on it counts even there. Only blocks above BUSY_BRIGHT matter.
+ */
+const int BUSY_REACH = 16, BUSY_BRIGHT = 160;
+const double BUSY_NONE = 0.004, BUSY_ALL = 0.08, CLEARLY_FROM = 1.15, CLEARLY_ALL = 1.9;
 /* The bright frame is left out if its edges are weaker than this share of the reference's. */
 const double BLURRED = 0.8;
 /* How much more things stand out from their surroundings, as a share of the difference (see brightenRow). */
@@ -2340,10 +2357,11 @@ namespace {
  * Brief: fill parts of a picture from their surroundings: brightness and colours spread from the blocks around
  *        into the gaps. Meant for even, very bright areas.
  * Params: f - the picture, changed in place; sx/sy - its shift; gap - per block of LOW x LOW pixels of the
- *         reference, 1 for those to fill; good - 1 for those the filling may come from; lw/lh - size of both.
+ *         reference, 1 for those to fill; good - 1 for those the filling may come from, 2 for those where the reference has
+ *         to say what is there; lw/lh - size of both; ref - the reference; darker - what a value of it is in f.
  * Returns: nothing.
  */
-void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer<uint8_t> &good, int lw, int lh) {
+void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer<uint8_t> &good, int lw, int lh, const Frame &ref, const uint8_t *darker) {
     const int w = f->width, h = f->height, cw = w / 2, ch = h / 2;
     struct Block { float y, u, v, n; };
     std::vector<Block> now((size_t)lw * lh, Block{ 0, 0, 0, 0 });
@@ -2355,12 +2373,22 @@ void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer
                 open.push_back(i);
             } else if (good[i]) {
                 Block &b = now[i];
+                const bool other = good[i] == 2;
+                const Frame &from = other ? ref : *f;
                 for (int k = 0; k < 16; k++) {
-                    const int x = clampi(bx * LOW + 2 * (k & 3) + sx, 0, w - 1), y = clampi(by * LOW + 2 * (k >> 2) + sy, 0, h - 1);
+                    const int x = clampi(bx * LOW + 2 * (k & 3) + (other ? 0 : sx), 0, w - 1), y = clampi(by * LOW + 2 * (k >> 2) + (other ? 0 : sy), 0, h - 1);
                     const size_t q = (size_t)std::min(y / 2, ch - 1) * cw + std::min(x / 2, cw - 1);
-                    b.y += f->y[(size_t)y * w + x] / 16.0f;
-                    b.u += f->u[q] / 16.0f;
-                    b.v += f->v[q] / 16.0f;
+                    b.y += from.y[(size_t)y * w + x] / 16.0f;
+                    b.u += from.u[q] / 16.0f;
+                    b.v += from.v[q] / 16.0f;
+                }
+                if (other) {
+                    /* the same light in the other exposure, colour by colour */
+                    const Rgb c = toRgb((int)lroundf(b.y), (int)lroundf(b.u), (int)lroundf(b.v));
+                    const float red = darker[c.r], green = darker[c.g], blue = darker[c.b];
+                    b.y = 0.299f * red + 0.587f * green + 0.114f * blue;
+                    b.u = 128 + 0.564f * (blue - b.y);
+                    b.v = 128 + 0.713f * (red - b.y);
                 }
                 b.n = 1;
             }
@@ -2435,6 +2463,59 @@ void fillGaps(Frame *f, int sx, int sy, const Buffer<uint8_t> &gap, const Buffer
 }  // namespace
 
 namespace {
+
+/*
+ * Brief: let the places in a map that don't count reach one block further, with a soft border of two more around them.
+ * Params: map - lw x lh blocks, 0 = doesn't count, to 255 = counts fully; changed in place.
+ * Returns: nothing.
+ */
+void softBorders(Buffer<uint8_t> *map, int lw, int lh) {
+    Buffer<uint8_t> least(map->size()), next(map->size());
+    const auto each = [&](const Buffer<uint8_t> &s, Buffer<uint8_t> *d, bool mean) {
+        parallelFor(lh, [&](int y0, int y1) {
+            for (int y = y0; y < y1; y++)
+                for (int x = 0; x < lw; x++) {
+                    int low = 255, sum = 0;
+                    for (int j = -1; j <= 1; j++)
+                        for (int k = -1; k <= 1; k++) {
+                            const int v = s[(size_t)clampi(y + j, 0, lh - 1) * lw + clampi(x + k, 0, lw - 1)];
+                            low = std::min(low, v);
+                            sum += v;
+                        }
+                    (*d)[(size_t)y * lw + x] = (uint8_t)(mean ? (sum + 4) / 9 : low);
+                }
+        }, 32);
+    };
+    each(*map, &least, false);
+    each(least, &next, true);
+    each(next, map, true);
+    for (size_t i = 0; i < map->size(); i++)
+        (*map)[i] = std::min((*map)[i], (uint8_t)std::min(255, 2 * least[i] + 40));
+}
+
+/*
+ * Brief: the mean of what is around each block of a map, whatever is there.
+ * Params: map - lw x lh blocks, changed in place; reach - blocks to each side.
+ * Returns: nothing.
+ */
+void around(Buffer<uint8_t> *map, int lw, int lh, int reach) {
+    Buffer<uint8_t> line(std::max(lw, lh));
+    for (int way = 0; way < 2; way++) {
+        const int n = way ? lh : lw, lines = way ? lw : lh, step = way ? lw : 1;
+        for (int l = 0; l < lines; l++) {
+            uint8_t *const p = map->data() + (size_t)l * (way ? 1 : lw);
+            int sum = 0;
+            for (int i = 0; i < n; i++)
+                line[i] = p[(size_t)i * step];
+            for (int i = -reach; i <= reach; i++)
+                sum += line[clampi(i, 0, n - 1)];
+            for (int i = 0; i < n; i++) {
+                p[(size_t)i * step] = (uint8_t)(sum / (2 * reach + 1));
+                sum += line[clampi(i + reach + 1, 0, n - 1)] - line[clampi(i - reach, 0, n - 1)];
+            }
+        }
+    }
+}
 
 /*
  * Brief: smooth a map of blocks inside areas of similar brightness, over a wide distance: cross-bilateral and separable, the
@@ -2625,6 +2706,20 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
         return;
     }
     bool lit = count > 2;  /* there is a +2 EV frame */
+    /*
+     * Now and then the camera is late with the dark exposure. Such a picture knows no more than the reference, and as nothing can be measured
+     * then, its white would count as many times brighter than white: flat white patches with sharp borders.
+     */
+    int ownX[3] = { 0, dx[1], lit ? dx[2] : 0 }, ownY[3] = { 0, dy[1], lit ? dy[2] : 0 };
+    const bool late = brightness(frames[0]) > NOT_DARK * brightness(frames[1]);
+    if (late) {
+        frames[0] = frames[1];
+        dx = ownX;
+        dy = ownY;
+        deepest = nullptr;
+    }
+    if (info)
+        info->late = late;
     out->y.resize((size_t)w * h);
     out->u.resize((size_t)cw * ch);
     out->v.resize((size_t)cw * ch);
@@ -2662,6 +2757,11 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     parallelFor(lit ? 2 : 1, [&](int first, int last) {
         for (int i = first; i < last; i++) {
             double offset = 0;
+            if (i == 0 && late) {
+                for (int v = 0; v < 256; v++)
+                    light[0][v] = (uint16_t)lround(LIGHT * toLight(v));
+                continue;
+            }
             const double factor = fitExposure(frames[2 * i], dx[2 * i], dy[2 * i], frames[1], i ? 0.25 : lit && !deepest ? 4.0 : 8.0,
                                               light[2 * i], 1, 0, &offset);
             if (i == 0) {
@@ -2738,10 +2838,16 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
      * Where something moved between the exposures, only the reference counts: its light and that of the
      * others have to agree, or, where it is clipped, theirs has to be at least that bright.
      */
+    /* What a picture loses goes to the reference, also where that is clipped: else the smallest rest would still be all there is. */
+    const auto counts = [&](int i, size_t j, double part) {
+        const int before = wmap[i][j], now = (int)lround(before * part);
+        wmap[i][j] = (uint8_t)now;
+        wmap[1][j] = (uint8_t)std::min(255, wmap[1][j] + before - now);
+    };
     for (int i = 0; i < 3; i += 2) {
         if (i == 2 && !lit)
             break;
-        Buffer<uint8_t> low, moved(ln), gap(ln), good(ln);
+        Buffer<uint8_t> low, trust(ln), gap(ln), good(ln);
         movedLuma(frames[i], dx[i], dy[i], &low);
         size_t gaps = 0;
         for (size_t j = 0; j < ln; j++) {
@@ -2751,21 +2857,58 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
             gap[j] = clipped && low[j] < 250 && e < GAP_LIGHT * r;
             good[j] = clipped;
             gaps += gap[j];
-            moved[j] = !clipped && low[j] < 245 && abs(e - r) > MOVED_LIGHT * std::max(e, r) + noise;
+            trust[j] = 255;
+            if (!clipped && low[j] < 245) {
+                const double off = (abs(e - r) - noise) / (double)std::max(std::max(e, r), 1), more = i == 0 && e > r ? MOVED_WHITE * smooth(170, 240, peaks[j]) : 0;
+                trust[j] = off <= MOVED_LIGHT + more ? 255 : (uint8_t)lround(255 * smooth(MOVED_ALL + more, MOVED_LIGHT + more, off));
+            }
+            if (!clipped && peaks[j] >= GAP_EDGE)
+                good[j] = 2;
         }
-        widen(&moved, lw, lh);
+        softBorders(&trust, lw, lh);
         for (size_t j = 0; j < ln; j++)
-            if (moved[j])
-                wmap[i][j] = 0;
+            if (trust[j] < 255)
+                counts(i, j, trust[j] / 255.0);
         if (i == 0 && gaps > 0) {
             /* Something was in front of a bright area only in the dark picture: that comes from around it. */
             widen(&gap, lw, lh);
             widen(&gap, lw, lh);
             for (size_t j = 0; j < ln; j++) {
-                gap[j] &= good[j];
-                good[j] &= !gap[j];
+                gap[j] = gap[j] && good[j] == 1;
+                if (gap[j])
+                    good[j] = 0;
             }
-            fillGaps(&frames[0], dx[0], dy[0], gap, good, lw, lh);
+            uint8_t darker[256];
+            for (int v = 0; v < 256; v++)
+                darker[v] = (uint8_t)clampi((int)lround(toValue((toLight(v) - darkOffset) / darkFactor)), 0, 255);
+            fillGaps(&frames[0], dx[0], dy[0], gap, good, lw, lh, frames[1], darker);
+            movedLuma(frames[0], dx[0], dy[0], &low);
+        }
+        if (i == 0) {
+            /*
+             * Where something moves, the pictures show it at two places, and what fits here doesn't fit next to it: a face gets double lips
+             * and patches. So near such places the dark picture only counts where there is clearly more light than white, like in a
+             * window or the sky. What is just white, like skin in the sun, is as good in the reference. By the light of a lamp it isn't: there
+             * the colours of what is clipped would show on the walls.
+             */
+            Buffer<uint8_t> busy(ln);
+            size_t some = 0;
+            for (size_t j = 0; j < ln; j++) {
+                /* What is dark itself doesn't matter: a flickering screen looks like something that moves, too. */
+                busy[j] = (trust[j] < 128 && peaks[j] > BUSY_BRIGHT) || gap[j] ? 255 : 0;
+                some += busy[j] != 0;
+            }
+            if (some > 0 && day > 0) {
+                around(&busy, lw, lh, lw / BUSY_REACH);
+                around(&busy, lw, lh, lw / BUSY_REACH);
+                for (size_t j = 0; j < ln; j++) {
+                    if (!busy[j] || !wmap[0][j])
+                        continue;
+                    const double much = day * smooth(BUSY_NONE, BUSY_ALL, busy[j] / 255.0);
+                    const double e = unpack(darkLight.row((int)(j / lw) * LOW + LOW / 2 + dy[0])[low[j]]);
+                    counts(0, j, 1 - much * (1 - smooth(CLEARLY_FROM, CLEARLY_ALL, e)));
+                }
+            }
         }
     }
 
@@ -2908,6 +3051,10 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
     }, 1024);
     for (int e = 0; e <= LIGHT; e++)
         plain[e] = (uint8_t)lround(toValue((double)e / LIGHT));
+    /* The light that has to be there for each value of the reference, whatever the dark picture says: close to white more and more of its own. */
+    uint16_t least[256];
+    for (int v = 0; v < 256; v++)
+        least[v] = (uint16_t)lround(light[1][v] * smooth(218, 252, v));
     /* For each finished value the light the camera would need for it, and how much the colours turn pale, of 256. */
     int needed[256], palest[256];
     /* 2^20 / v, dividing takes long. */
@@ -3037,8 +3184,8 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 stayNearRow(level[2], LIGHT / 200, w, level[4]);
                 stayNearRow(level[3], LIGHT / 200, w, level[5]);
             }
-            atLeastRow(level[2], light[1][RESP_REF_MAX], w, level[0]);
-            atLeastRow(level[3], light[1][RESP_REF_MAX], w, level[1]);
+            atLeastRow(&frames[1].y[(size_t)(2 * cy) * w], least, w, level[0]);
+            atLeastRow(&frames[1].y[(size_t)(2 * cy + 1) * w], least, w, level[1]);
             blendRow(mean[1], node, Distance(cy), range, ex, cw, level[6], level[7], wd, wb);
             if (deepest) {
                 /*
@@ -3072,7 +3219,9 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                 const uint8_t *const last = deepest ? under.data() : nullptr;
                 const int believed = deepest ? deepLight.sure(2 * cy + deepY) : 0;
                 /* How much of a colour is clipped, by the second strongest as well: a red lamp is not white. */
-                const auto clipped = [](const Rgb &c) {
+                const auto clipped = [late](const Rgb &c) {
+                    if (late)   /* nobody knows how bright it is: only what has no colour left is white, bright skin isn't */
+                        return clampi((std::min(std::min(c.r, c.g), c.b) - GONE_FROM) * 256 / (GONE_ALL - GONE_FROM), 0, 256);
                     const int second = std::max(std::min(c.r, c.g), std::min(std::max(c.r, c.g), c.b));
                     return clampi(((second + std::max(std::max(c.r, c.g), c.b) + 1) / 2 - GONE_FROM) * 256 / (GONE_ALL - GONE_FROM), 0, 256);
                 };
@@ -3085,6 +3234,8 @@ void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, Fu
                             const int seen = clampi((own - PALE_NONE) * 256 / (PALE_ALL - PALE_NONE), 0, 256) * believed >> 8;
                             part += (clipped(toRgb(own, last[2 * w + x], last[2 * w + cw + x])) - part) * seen >> 8;
                         }
+                        /* only as far as the dark picture counts here: something else may have been there */
+                        part = part * std::min((int)wd[x], 4096) >> 12;
                     }
                     gone[x] = (uint16_t)part;
                 }

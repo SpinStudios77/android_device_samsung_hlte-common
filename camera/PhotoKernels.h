@@ -1267,20 +1267,25 @@ inline void stayNearRow(const uint16_t *ref, int slack, int n, uint16_t *e) {
 /*
  * Brief: where the middle exposure is clipped, the scene is at least that bright. If the dark one says
  *        something else, something moved; it must not leave a dark spot there.
- * Params: ref - n brightnesses of the middle exposure on the common scale; clipped - from there on it
- *         counts as clipped; n - length; e - those of
- *         the dark one, changed in place.
+ * Params: s - n pixels of the middle exposure; least - for each of the 256 values the brightness that has to be there, on the
+ *         common scale; n - length; e - the brightnesses of the dark one, changed in place.
  * Returns: nothing.
  */
-inline void atLeastRow(const uint16_t *ref, int clipped, int n, uint16_t *e) {
+inline void atLeastRow(const uint8_t *s, const uint16_t *least, int n, uint16_t *e) {
     int x = 0;
     for (; x + 8 <= n; x += 8) {
-        const uint16x8_t r = vld1q_u16(ref + x), v = vld1q_u16(e + x);
-        vst1q_u16(e + x, vmaxq_u16(v, vandq_u16(r, vcgeq_u16(r, vdupq_n_u16(clipped)))));
+        uint32_t v[2];
+        memcpy(v, s + x, 8);
+        /* mostly nothing is bright enough */
+        if (!((v[0] | v[1]) & 0x80808080u))
+            continue;
+        uint16_t m[8];
+        for (int k = 0; k < 8; k++)
+            m[k] = least[s[x + k]];
+        vst1q_u16(e + x, vmaxq_u16(vld1q_u16(e + x), vld1q_u16(m)));
     }
     for (; x < n; x++)
-        if (ref[x] >= clipped)
-            e[x] = std::max(e[x], ref[x]);
+        e[x] = std::max(e[x], least[s[x]]);
 }
 
 /* One of the exposures for blendRow(), already moved into place. */

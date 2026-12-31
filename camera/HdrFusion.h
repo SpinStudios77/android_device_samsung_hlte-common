@@ -309,6 +309,7 @@ struct FuseInfo {
     double bright = 0;       /* share of the picture that is brighter than that white, 0..1 */
     double gain = 1;         /* how much brighter the whole picture was made, in linear light */
     double crisp = 1;        /* how strong edges are in the +2 EV frame, compared with the 0 EV one */
+    bool late = false;       /* the dark frame was as bright as the 0 EV one and didn't count */
 };
 void fuse(Frame *frames, int count, const int *dx, const int *dy, Frame *out, FuseInfo *info = nullptr,
           double lift = 0,

@@ -294,6 +294,11 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
  */
 #define SERIES_DEEP_PROP "camera.series.deep"
 #define DARK_SHARE 0.6
+/*
+ * Sometimes the camera is late with the first exposure, and number 1 is the dark picture. It is taken instead of number 0 if it has less
+ * than that share of its brightness.
+ */
+#define LATER_DARK 0.8
 /* The darkest picture has less than that share of the dark one's brightness. */
 #define DEEPEST_SHARE 0.8
 #define HDR_CHROMA_RADIUS 4
@@ -307,8 +312,8 @@ static const char HAL_EXPOSURES[] = "-2,0,2\0" "0,0,0,0,0\0" "[PARM_DBG] AE_BRAC
  * brightness and in the colours.
  */
 static const struct { double open, hold, exposure, lift, noise; int chroma; } LOOK[] = {
-    { 0.1, 0.5, 0.74, 0.5, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS }, { 0.5, 1.0, 0.88, 0.7, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
-    { 0.4, 0.8, 1.15, 1.4, 2.0, 8 }, { 0.1, 0.5, 0.74, 0.5, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
+    { 0.4, 0.6, 0.78, 0.8, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS }, { 0.5, 1.0, 0.88, 0.7, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
+    { 0.4, 0.8, 1.15, 1.4, 2.0, 8 }, { 0.4, 0.6, 0.78, 0.8, PHOTO_NR_STRENGTH, SMART_CHROMA_RADIUS },
 };
 /* With a high sensitivity noise is all there is in the darkest areas: at ISO OPEN_NONE they are opened by OPEN_LEAST of that. */
 #define OPEN_ALL 200.0
@@ -367,6 +372,8 @@ struct ShotCapture {
     camera_device_t *vendor = NULL;  /* the HAL's camera, it knows the exposure afterwards */
     std::string settings;    /* parameters at that moment, for the EXIF */
     std::deque<hdr::Frame> frames;  /* kept frames the worker hasn't taken yet */
+    double firstLight = 0;          /* brightness of number 0 of a series */
+    hdr::Frame darker;              /* number 1, if that is the dark one, see LATER_DARK */
     std::thread worker;
 };
 static ShotCapture gShot;
@@ -1599,8 +1606,8 @@ static void shot_worker()
               "fuse %lld ms, denoise %lld ms", used, result.width, result.height, dx[0], dy[0],
               dx[2], dy[2], ms(t0, t1), ms(t1, t2), ms(t2, t3),
               ms(t3, std::chrono::steady_clock::now()));
-        ALOGI("HDR: brightest parts at %.1f x white, %.1f %% brighter than white, made %.2f x as bright",
-              info.range, 100 * info.bright, info.gain);
+        ALOGI("HDR: brightest parts at %.1f x white, %.1f %% brighter than white, made %.2f x as bright%s",
+              info.range, 100 * info.bright, info.gain, info.late ? ", NO DARK PICTURE" : "");
     } else if (series) {  /* the back camera */
         auto arrived = t0;  /* of the last frame */
         const bool several = expected > BRIGHT_FRAMES;  /* the normal ones are merged */
@@ -1634,6 +1641,14 @@ static void shot_worker()
             }
             f = hdr::Frame();
             used++;
+        }
+        {
+            std::lock_guard<std::mutex> lock(gShot.lock);
+            if (gShot.darker.width > 0 && used > 0) {
+                ALOGI("number 1 is the dark picture");
+                dark = std::move(gShot.darker);
+                gShot.darker = hdr::Frame();
+            }
         }
         if (several && used > first)
             merger.average(&result);
@@ -1696,9 +1711,9 @@ static void shot_worker()
             hdr::naturalSkin(&result);
         }
         ALOGI("%s: %d frames %dx%d, shifts%s, last one after %lld ms, merged in %lld ms, highlights %lld ms, noise "
-              "(%.1f, ISO %d) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright, bright one %.2f", SHOT_NAME[mode], used, result.width, result.height,
+              "(%.1f, ISO %d) %lld ms; %.2f %% clipped, brightest parts at %.1f x white, made %.2f x as bright, bright one %.2f%s", SHOT_NAME[mode], used, result.width, result.height,
               shifts, ms(t0, arrived), ms(arrived, t1), ms(t1, t2), noise, iso, ms(t2, std::chrono::steady_clock::now()),
-              100 * clipped, info.range, info.gain, info.crisp);
+              100 * clipped, info.range, info.gain, info.crisp, info.late ? ", NO DARK PICTURE" : "");
     } else {
         auto arrived = t0;  /* of the last frame */
         hdr::NightMerger merger;
@@ -1797,6 +1812,7 @@ static void shot_arm(struct camera_device *device, ShotMode mode, int frames)
     gShot.owed = gShot.series ? gShot.series : frames;
     gShot.received = 0;
     gShot.frames.clear();
+    gShot.darker = hdr::Frame();
     gShot.width = width;
     gShot.height = height;
     gShot.quality = quality > 0 ? std::min(quality, QUALITY_MOST) : QUALITY_MOST;
@@ -1835,6 +1851,21 @@ static bool shot_take_frame(const camera_memory_t *data)
         return true;
     if (gShot.series) {
         const int number = gShot.series - 1 - gShot.owed;
+        if (number < 2 && gShot.mode != SHOT_HDR && data->size >= (size_t)gShot.width * gShot.height) {
+            /* the brightness comes first in the buffer, row by row */
+            const uint8_t *const y = (const uint8_t *)data->data;
+            uint64_t sum = 0;
+            size_t all = 0;
+            for (int row = 8; row < gShot.height; row += 24)
+                for (int x = 8; x < gShot.width; x += 24, all++)
+                    sum += y[(size_t)row * gShot.width + x];
+            const double light = all ? (double)sum / all : 0;
+            ALOGI("series: number %d has a brightness of %.0f", number, light);
+            if (number == 0)
+                gShot.firstLight = light;
+            else if (light < LATER_DARK * gShot.firstLight)
+                hdr::copyNv16(y, data->size, gShot.width, gShot.height, &gShot.darker);
+        }
         if ((number == 1 && gShot.mode != SHOT_HDR) || (number == 2 && gShot.expected == BRIGHT_FRAMES))
             return true;  /* one of the exposures in between */
     }
